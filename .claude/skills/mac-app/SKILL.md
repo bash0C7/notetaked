@@ -5,7 +5,7 @@ description: Notetake.app（メニューバーapp + daemon）を起動し、メ�
 
 # mac-app — Notetake.appの起動と自動操作
 
-前提: `make app`済み。System Events（アクセシビリティ）の許可はこのターミナルに付与済み。全て`scripts/`配下。
+前提: 操作するのは`make install-app`で`/Applications`へ入れた版（別のappは`NOTETAKE_APP_PATH`で指す）。System Events（アクセシビリティ）の許可はこのターミナルに付与済み。全て`scripts/`配下。
 
 ## 起動 / 停止
 - 起動（stderrを`/tmp/notetake-app.log`へ）: `scripts/launch.sh [logpath]` — 動いていれば「終了」してから起動し、`serve ready`まで待つ
