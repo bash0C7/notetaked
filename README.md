@@ -20,16 +20,17 @@ Macのメニューバーappとdaemonで会議音声（マイク + システム�
 
 - macOS（Apple Silicon、Apple Intelligence有効なMacで`polish`が動く）、Xcode、xcodegen
 - 初回はネット: `swift package --disable-keychain --disable-netrc resolve`（FluidAudioのbinaryTarget）、ja-JP音声モデル
-- iPhone / Watchは実機のみ（Apple Development証明書、`Apps/project.yml`のAutomatic署名）
+- mac appとdaemonの署名: 新しいMacでは最初に`scripts/create-local-signing-identity.sh`で自己署名identity「Notetake Local Signing」を作る（パスワードのダイアログが出る）
+- iPhone / Watchは実機のみ（Apple Development証明書、`Apps/project.yml`のAutomatic署名。Xcodeへのアカウントログインが要る）
 
 ## ビルドと検証
 
 ```bash
 make verify   # 検証ゲート: swift build（警告ゼロ）→ swift test → make app → iOS + watchOSコンパイル。最終行 verify: OK
 make test     # Swiftの全テスト
-make daemon   # .build/release/notetakedをリリースビルドして署名
+make daemon   # .build/release/notetakedをリリースビルドして「Notetake Local Signing」で署名（identityが無ければ失敗）
 make project  # Apps/Notetake.xcodeprojをxcodegenで生成
-make app      # daemon同梱のNotetake.appをビルドし、Personal Teamで自動署名
+make app      # daemon同梱のNotetake.appをビルドし、「Notetake Local Signing」で署名
 make install-app  # /Applications/Notetake.appへ配置し、旧appを終了して新appを起動・正常性確認
 make register-login-item # install-app後、ログイン時起動がenabled, allowedで登録されたことを検証
 make clean    # .buildと生成済みXcodeプロジェクトを削除

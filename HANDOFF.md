@@ -1,5 +1,14 @@
 # HANDOFF — Notetake / notetaked
 
+## 状態（2026-11-27）— mac appとdaemonを自己署名identity`Notetake Local Signing`で署名する（`main`で`make verify`通過: 743テスト）。`/Applications`はこの版（2026-11-27 23:11に`make install-app`）
+
+- **発端**: 2026-11-24、メニューに「ログイン時自動起動の登録に失敗しました: Operation not permitted」。`backgroundtaskmanagementd`のログに`Trust evaluate failure: [leaf Revocation4]`。appを署名したApple Development証明書（SHA-1 `4EAF4305…`）がOCSPで`revoked`（2026-11-20 21:50 JST、理由`superseded`）。keychainのApple Development証明書は3本とも失効。`security find-identity -v`は失効をすぐには反映せず、有効と表示していた
+- **user決定**: Xcodeへのアカウントログインはしない。iPhone / Watchは最近使っていないので後回しにし、mac appを安定して使えることを優先する
+- **やったこと**: login keychainに自己署名のコード署名証明書`Notetake Local Signing`（SHA-1 `F89C430D…`、10年）を作り、codeSignに限って信頼した（信頼しないと`codesign`が`errSecInternalComponent`）。新しいMacでは`scripts/create-local-signing-identity.sh`で作る。mac targetは`Apps/project.yml`でManual署名、daemonは`Makefile`の`MAC_SIGN_IDENTITY`。identityが無ければ`make daemon`は失敗する（ad-hocへ落とさない）
+- **実機で確認済み（2026-11-27 23:11、`make install-app`後）**: `/Applications/Notetake.app`とdaemonの`Authority=Notetake Local Signing`。`backgroundtaskmanagementd`の判定が`[enabled, allowed, notified]`になり、信頼の失敗は出ない。メニューに「エラーあり」が出ない
+- **未確認**: 再ログイン後に実際に自動起動するか。署名の切り替えに伴うTCC（マイク / システム音声）の再許可の出方と、その後の収録
+- **iPhone / Watch**: 署名に使える証明書が無い。入れ直すにはXcodeへのアカウントログインが要る
+
 ## 状態（2026-11-20）— エラー表示をアイコン + ライブパネルにし、回復したら消す（branch `error-indicator`、`main`へmerge済み `cb2ab11`。merge後の`main`で`make verify`通過: 743テスト）。`/Applications`は`ff5e35d`の版（2026-11-20に`make install-app`）
 
 - **発端**: メニューの赤字（`10:01 system: 生音声を書けません: … No space left on device`）が長い英語の1行で読めず、ディスクの空きが戻っても消えなかった

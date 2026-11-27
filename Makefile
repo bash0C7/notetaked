@@ -1,6 +1,7 @@
-# Use a valid Apple Development identity once Xcode has created one for the Personal Team.
-# The fallback keeps the bootstrap build available before the first certificate exists.
-DAEMON_IDENTITY ?= $(shell security find-identity -v -p codesigning | awk '/"Apple Development/ && !/CSSMERR/ { print $$2; exit }')
+# mac appとdaemonの署名に使う自己署名identity（作成はscripts/create-local-signing-identity.sh）。
+# ad-hocへ落とさないのは、ビルドごとにcdhashが変わってTCC（マイク / システム音声）の許可が毎回外れるため。
+# Apple Developmentの証明書も使わない。失効済みのものでは、SMAppServiceの登録がbackgroundtaskmanagementdに拒否される。
+MAC_SIGN_IDENTITY ?= Notetake Local Signing
 DERIVED := .build/DerivedData
 APP_BUNDLE := $(DERIVED)/Build/Products/Debug/Notetake.app
 INSTALL_APP ?= /Applications/Notetake.app
@@ -25,9 +26,9 @@ test:
 daemon:
 	swift build -c release --product notetaked \
 	  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Sources/notetaked/Info.plist
-	@identity="$(DAEMON_IDENTITY)"; \
-	if [ -z "$$identity" ]; then identity=-; fi; \
-	codesign --force --sign "$$identity" --identifier io.github.bash0c7.notetaked .build/release/notetaked
+	@security find-identity -v -p codesigning | grep -F '"$(MAC_SIGN_IDENTITY)"' >/dev/null || { \
+	  echo "error: 署名identity「$(MAC_SIGN_IDENTITY)」がkeychainに無い。scripts/create-local-signing-identity.shを実行する" >&2; exit 1; }
+	codesign --force --sign "$(MAC_SIGN_IDENTITY)" --identifier io.github.bash0c7.notetaked .build/release/notetaked
 
 project:
 	cd Apps && xcodegen generate

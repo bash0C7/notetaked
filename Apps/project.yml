@@ -41,6 +41,13 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.bash0c7.notetake
         ENABLE_HARDENED_RUNTIME: false
         ENABLE_APP_SANDBOX: false
+        # Apple Developmentの証明書は全て失効済みで、Xcodeにアカウントも無いため、Automaticでは署名できない。
+        # ad-hocにしないのは、ビルドごとにcdhashが変わりTCC（マイク / システム音声）の再許可が毎回出るため。
+        # scripts/create-local-signing-identity.shで作る自己署名identityに固定する。
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Notetake Local Signing"
+        DEVELOPMENT_TEAM: ""
+        PROVISIONING_PROFILE_SPECIFIER: ""
     postBuildScripts:
       - name: Embed notetaked
         script: |
