@@ -4,9 +4,9 @@ iPhoneとWatchに関わる状態・注意・未確認をここに置く。Mac側
 
 ## 配置と署名
 
-- **iPhone 16e**: `7b5597f`相当（2026-10-18に入れた）。その後の`524abfb`（最終受信・文字の経過秒を日付時刻で表示する変更）は入れた記録が無い
-- **Apple Watch Series 8**: `d9bf139`相当（2026-10-18に入れた）。`d9bf139`以降にWatchとShared（`Apps/NotetakeWatch` / `Apps/Shared`）を変えたcommitは無く、現行のWatchコードと同じ
-- **今は再署名できない**: 使える署名証明書が無く、入れ直すにはXcodeへのアカウントログインが要る。userはログインしない（2026-11-27）。無料Personal Teamなので1端末3 appまで、iCloud entitlementも使えない
+- **iPhone 16e**: `7b5597f`相当。その後の`524abfb`（最終受信・文字の経過秒を日付時刻で表示する変更）は入っていない
+- **Apple Watch Series 8**: `d9bf139`相当。`d9bf139`以降にWatchとShared（`Apps/NotetakeWatch` / `Apps/Shared`）を変えたcommitは無く、現行のWatchコードと同じ
+- **今は再署名できない**: 使える署名証明書が無く、入れ直すにはXcodeへのアカウントログインが要る。userはログインしない。無料Personal Teamなので1端末3 appまで、iCloud entitlementも使えない
 - **対象機はiPhone 16eだけ**: iPhone 13 Proは`input.spatial`がfalseでFOAの方位経路を実行できないため対象外。`.claude/skills/device/SKILL.md`に書いてあり、scriptsの端末idも16eとWatchだけ
 
 ## 入れ替えの注意
@@ -24,13 +24,9 @@ iPhoneとWatchに関わる状態・注意・未確認をここに置く。Mac側
 
 - Watchが小片を閉じるたびに`sendMessage`の合図でiPhoneを起こす
 - 手首を下げるとWatchは`isReachable`がfalseになり合図が届かない。iPhoneの「Watch受信モード」（無音再生で背面に生き続ける）を常用する。12時間で自動offになるので、1日1回iPhoneアプリを前面にして入れ直す
+- 受信モードが入っていれば、手首を下げたままでもWatchの発話は約15〜18秒でMacの収録に`platform: watchos / source: watch`として入る。手首を下げ・ロックのまま約60分録音すると、小片は欠番なく転送される
 - iPhoneのmic収録中は無音再生が止まり、終わると再開する
 - 通話・Siri・タイマーなどの中断でWatchの収録が止まると、自動では再開しないので手動で開始し直す
-
-## 実機で確認済み
-
-- 2026-10-18: Watch受信モードで、手首を下げたままでもWatchの発話が約15〜18秒でMacの収録に`platform: watchos / source: watch`として入る
-- 2026-10-18: Watchを手首を下げ・ロックのまま約60分録音（G1）して、小片180個・欠番0・転送失敗0
 
 ## 実機で未確認（Watch継続収録）
 
@@ -38,12 +34,12 @@ iPhoneとWatchに関わる状態・注意・未確認をここに置く。Mac側
 - 中断（通話・Siri・AirPods・アラーム）でMacのWatch行がalertになるまで
 - 2時間・8時間の連続
 - ζの1時間あたりの電池（目標3%/時以下。userが着けて測る必要がある）
-- 参考値: Watchは約30分で10%減った（画面の点灯を含みうる）。userのタイマーでWatchの収録が`halted`になり、再開は手動だった
+- 参考値: Watchは約30分で10%減った例がある（画面の点灯を含みうる）。タイマーでWatchの収録が`halted`になり、再開は手動だった
 
 ## user決定
 
-- Watchの電池・中断・2時間・8時間の試験は「日頃の利用から、また問い合わせる」（2026-10-18）。userは「いったん区切り。このまま使い続けたい」とした
-- 方位の軸校正（issue #2）はしない（2026-10-09）。iPhoneのFOA方位は4方向に分かれず、校正は不要と判断
+- Watchの電池・中断・2時間・8時間の試験は、日頃の利用から問い合わせを受けて進める。userは「いったん区切り。このまま使い続けたい」としている
+- 方位の軸校正（issue #2）はしない。iPhoneのFOA方位は4方向に分かれず、校正は不要と判断
 - `HKWorkoutSession`は使わない。ヘルスケアの`signal-layer`は破棄（PR #20 close）。個人開発署名のまま
 
 ## 既知の挙動・見送り
