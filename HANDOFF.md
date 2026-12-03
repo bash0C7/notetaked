@@ -5,9 +5,9 @@
 ## 現在の状態
 
 ### 配置と署名
-- **Mac**: `/Applications/Notetake.app`は`main`の現行コードの版。appとdaemonは自己署名identity`Notetake Local Signing`で署名している（`Authority=Notetake Local Signing`）。この署名で、ログイン項目の登録は`backgroundtaskmanagementd`に`[enabled, allowed, notified]`と判定され、マイクとsystem音声の両方が文字起こしされる
-  - 自己署名にした理由: appを署名していたApple Development証明書がOCSPで失効し、`backgroundtaskmanagementd`が`Trust evaluate failure`でログイン時自動起動の登録を拒否した（「Operation not permitted」）。keychainのApple Development証明書は3本とも失効している。`security find-identity -v`は失効を反映せず有効と表示するので当てにしない
-  - 作り方: login keychainに自己署名のコード署名証明書（10年）を作り、codeSignに限って信頼する（信頼しないと`codesign`が`errSecInternalComponent`）。新しいMacでは`scripts/create-local-signing-identity.sh`。mac targetは`Apps/project.yml`でManual署名、daemonは`Makefile`の`MAC_SIGN_IDENTITY`。identityが無いと`make daemon`は失敗する（ad-hocへ落とすと、ビルドごとにcdhashが変わりTCCの許可が毎回外れるため）
+- **Mac**: `/Applications/Notetake.app`は`main`の現行コードの版。appとdaemonは自己署名identity`Notetake Local Signing`で署名している（`Authority=Notetake Local Signing`）。identityはこのMacのlogin keychainで作り直したもので、作り直した署名でのログイン項目の登録とTCCの許可は未確認（「未確認・既知の問題」）
+  - 自己署名にした理由: appを署名していたApple Development証明書がOCSPで失効し、`backgroundtaskmanagementd`が`Trust evaluate failure`でログイン時自動起動の登録を拒否した（「Operation not permitted」）。keychainのApple Development証明書の失効は`security find-identity -v`に反映されず有効と表示されるので当てにしない
+  - 作り方: login keychainに自己署名のコード署名証明書（10年）を作り、codeSignに限って信頼する（信頼しないと`codesign`が`errSecInternalComponent`）。新しいMacでは`scripts/create-local-signing-identity.sh`。mac targetは`Apps/project.yml`でManual署名、daemonは`Makefile`の`MAC_SIGN_IDENTITY`。identityはMacごとのlogin keychainにあり、無いと`make daemon`はswift buildの前に失敗する（ad-hocへ落とすと、ビルドごとにcdhashが変わりTCCの許可が毎回外れるため）。消えていたらscriptで作り直す。作り直すと署名が変わり、TCCの再許可が出る
 
 ### iPhone / Watch
 - iPhone 16eは`7b5597f`相当、Apple Watch Series 8は`d9bf139`相当。再署名にXcodeへのアカウントログインが要る（userは当面しない決定）
@@ -55,6 +55,7 @@
 ## 未確認・既知の問題
 
 ### 実機で未確認
+- **作り直したidentityでの署名**: マイクとsystem音声が文字起こしされるか。`sfltool dumpbtm`のNotetakeは`[enabled, allowed, notified]`だが、記録のTeam Identifierは旧証明書のもので、作り直した署名で登録し直されたかは分からない
 - **ログイン時の自動起動**: 再ログイン後に実際に自動起動するか（登録の判定は`enabled, allowed`）
 - **再開待ちが10秒続くと警告にする**判定（Coreで単体テスト済み、実機では未確認）
 - エラー表示: `31996c0`以降の版のキー付きの帯・一時表示の見た目、ディスク満杯からの回復（実機で再現していない）
