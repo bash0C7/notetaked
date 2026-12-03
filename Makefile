@@ -24,10 +24,10 @@ test:
 	swift test
 
 daemon:
-	swift build -c release --product notetaked \
-	  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Sources/notetaked/Info.plist
 	@security find-identity -v -p codesigning | grep -F '"$(MAC_SIGN_IDENTITY)"' >/dev/null || { \
 	  echo "error: 署名identity「$(MAC_SIGN_IDENTITY)」がkeychainに無い。scripts/create-local-signing-identity.shを実行する" >&2; exit 1; }
+	swift build -c release --product notetaked \
+	  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Sources/notetaked/Info.plist
 	codesign --force --sign "$(MAC_SIGN_IDENTITY)" --identifier io.github.bash0c7.notetaked .build/release/notetaked
 
 project:
