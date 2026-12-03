@@ -5,9 +5,9 @@
 ## 現在の状態
 
 ### 配置と署名
-- **Mac**: `/Applications/Notetake.app`は`main`の現行コードの版。appとdaemonは自己署名identity`Notetake Local Signing`で署名している（`Authority=Notetake Local Signing`）。identityはこのMacのlogin keychainで作り直したもので、作り直した署名でのログイン項目の登録とTCCの許可は未確認（「未確認・既知の問題」）
-  - 自己署名にした理由: appを署名していたApple Development証明書がOCSPで失効し、`backgroundtaskmanagementd`が`Trust evaluate failure`でログイン時自動起動の登録を拒否した（「Operation not permitted」）。keychainのApple Development証明書の失効は`security find-identity -v`に反映されず有効と表示されるので当てにしない
-  - 作り方: login keychainに自己署名のコード署名証明書（10年）を作り、codeSignに限って信頼する（信頼しないと`codesign`が`errSecInternalComponent`）。新しいMacでは`scripts/create-local-signing-identity.sh`。mac targetは`Apps/project.yml`でManual署名、daemonは`Makefile`の`MAC_SIGN_IDENTITY`。identityはMacごとのlogin keychainにあり、無いと`make daemon`はswift buildの前に失敗する（ad-hocへ落とすと、ビルドごとにcdhashが変わりTCCの許可が毎回外れるため）。消えていたらscriptで作り直す。作り直すと署名が変わり、TCCの再許可が出る
+- **Mac**: ビルドして使うMacはApple M4 ProとMacBook Air M3。どちらも`make install-app`で`/Applications/Notetake.app`を置き、appとdaemonを自己署名identity`Notetake Local Signing`で署名する（`Authority=Notetake Local Signing`）。identityは各Macのlogin keychainに別々に作るので、証明書はMacごとに違う。MacBook Air M3の版は`main`の現行コードで、この署名でマイクとsystem音声の両方が文字起こしされる。M4 Proの版はそのMacで確かめる
+  - 自己署名にした理由: appを署名していたApple Development証明書がOCSPで失効し、`backgroundtaskmanagementd`が`Trust evaluate failure`でログイン時自動起動の登録を拒否した（「Operation not permitted」）。Apple Development証明書の失効は`security find-identity -v`に反映されず有効と表示されるので当てにしない
+  - 作り方: login keychainに自己署名のコード署名証明書（10年）を作り、codeSignに限って信頼する（信頼しないと`codesign`が`errSecInternalComponent`）。Macごとに最初に1回`scripts/create-local-signing-identity.sh`を実行する（パスワードのダイアログが出る。初回の収録でTCCの許可が出る）。identityが無いMacでは`make daemon`がswift buildの前に失敗する（ad-hocへ落とさないのは、ビルドごとにcdhashが変わりTCCの許可が毎回外れるため）。mac targetは`Apps/project.yml`でManual署名、daemonは`Makefile`の`MAC_SIGN_IDENTITY`
 
 ### iPhone / Watch
 - iPhone 16eは`7b5597f`相当、Apple Watch Series 8は`d9bf139`相当。再署名にXcodeへのアカウントログインが要る（userは当面しない決定）
@@ -41,7 +41,7 @@
 - **音を出す実機テストは避ける**（イヤホンへ流れ続けるため）。確定の検証は`.claude/skills/daemon-realtest/scripts/silent-finalize.py`で生音声を作ってserveで確定させる。`say`をスピーカーから出してもmicは約-60 dBFSで認識されない
 - **蓋を閉じている間は内蔵micがゼロ音声になる**ので、赤の「音声がゼロです」にはならず蓋の情報表示になる（判定は単体テスト済み）
 - **mac appの起動は`open /Applications/Notetake.app`**（binary直起動はUIが壊れる）。自動操作は`.claude/skills/mac-app`（メニュー項目の文字列に依存。メニューの文言を変えるときはskillも直す）。メニューは「収録開始」「収録停止」、ライブパネルは「セッション開始」「セッション終了」で食い違ったまま（`MenuContent.swift` / `LivePanelView.swift`）
-- 開発機はApple M4 Pro。Foundation Models（`polish`）はApple Intelligence有効なMacで動き、sessionあたり4096 token（`--max-characters`でchunkを小さくできる）
+- 開発機はApple M4 ProとMacBook Air M3。Foundation Models（`polish`）はApple Intelligence有効なMacで動き、sessionあたり4096 token（`--max-characters`でchunkを小さくできる）
 - 状態ファイル（`~/Library/Application Support/Notetake/state/`）で今使うのは`process.heartbeat`・`capture-desired.json`・`capture-actual.json`・`capture-daemon.lock`。`capture-command.json`・`capture-event.json`・`capture.heartbeat`・`current-session.json`と`.tmp-`を含む一時ファイルは、どのprocessも読まないので手で消してよい
 - 内蔵マイク+スピーカーで`--source both`収録すると、スピーカーの音をマイクが拾い、system音声とほぼ同じ内容がmic側にも別発話として二重に載る。同一Mac上のmic / system segは統合しない設計（`Reconciler`の同一deviceは統合しないガード）で、アプリ内`polish`も要約しない設計のため解消しない。**アプリ側で重複排除しない**（userの判断）。回避: ヘッドホン（AirPods等）をマイクにする、または`final.md`を外部の汎用AIへ渡して整形してもらう
 
@@ -55,7 +55,6 @@
 ## 未確認・既知の問題
 
 ### 実機で未確認
-- **作り直したidentityでの署名**: マイクとsystem音声が文字起こしされるか。`sfltool dumpbtm`のNotetakeは`[enabled, allowed, notified]`だが、記録のTeam Identifierは旧証明書のもので、作り直した署名で登録し直されたかは分からない
 - **ログイン時の自動起動**: 再ログイン後に実際に自動起動するか（登録の判定は`enabled, allowed`）
 - **再開待ちが10秒続くと警告にする**判定（Coreで単体テスト済み、実機では未確認）
 - エラー表示: `31996c0`以降の版のキー付きの帯・一時表示の見た目、ディスク満杯からの回復（実機で再現していない）
