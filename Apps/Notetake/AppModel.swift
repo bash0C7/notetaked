@@ -909,12 +909,12 @@ final class AppModel {
         case .volatile(let source, let text):
             volatile[source] = text
         case .error(let message, _):
-            FileHandle.standardError.write(Data("notetaked error: \(message)\n".utf8))
+            ServeLog.write("error: \(message)")
         case .resolved:
             break
         case .log(let message):
             lastLog = message
-            FileHandle.standardError.write(Data("notetaked log: \(message)\n".utf8))
+            ServeLog.write("log: \(message)")
         case .peer(let device, let deviceName, let connected):
             if connected {
                 wasPeerConnected = true

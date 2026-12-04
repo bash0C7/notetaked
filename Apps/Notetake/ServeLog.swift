@@ -1,6 +1,6 @@
 import Foundation
 
-/// serveの起動・終了・stderrを`~/Library/Logs/Notetake/serve.log`へ残す。
+/// serveの起動・終了・stderrと、serveが送るerror・logを`~/Library/Logs/Notetake/serve.log`へ残す。
 /// serveが落ちた理由は、落ちた後のappからは標準エラーに流しただけでは辿れないため、ファイルに残す。
 enum ServeLog {
     private static let maxBytes = 1_000_000

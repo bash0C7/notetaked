@@ -15,7 +15,7 @@
 
 ### Macで動いているもの（現行機能の要点）
 - 取り込みは`capture-daemon`（生音声をOS tmpへ書く）と`serve`（確定・出力・制御）の2process。収録の停止・区切りの後に、生音声全体を一括で文字起こし・話者分離して`final.md`と`speakers.json`を作る（収録中の発話に話者は付けない）
-- `serve`が落ちたら、appが間隔を伸ばしながら（1→2→4→…最大30秒）諦めず再起動し、メニューとライブパネルに「serveを起動 / 再起動」がある。serveの起動・終了・stderrは`~/Library/Logs/Notetake/serve.log`（1MBで`serve.log.1`へ退避）。固まったserve（`SIGSTOP`）も「serveを再起動」で強制終了して起動し直す
+- `serve`が落ちたら、appが間隔を伸ばしながら（1→2→4→…最大30秒）諦めず再起動し、メニューとライブパネルに「serveを起動 / 再起動」がある。serveの起動・終了・stderrと、serveが送るerror・log（確定の失敗の文を含む）は`~/Library/Logs/Notetake/serve.log`（1MBで`serve.log.1`へ退避）。固まったserve（`SIGSTOP`）も「serveを再起動」で強制終了して起動し直す
 - 常時インジケーター: ライブパネルとiPhoneアプリに音量グラフと状態を常に出す（ゼロ音声3秒・開始の猶予5秒・文字が出ない30秒・daemon無応答15秒は初期値）
 - エラー表示: アイコン（`exclamationmark.triangle` / `waveform`）+ メニュー1行 + ライブパネルの赤い帯。**エラーの状態が回復したら消える**（`ErrorBook`、keyごと）。操作を断ったエラーは10秒の一時表示、収録を止めると収録の処理のエラーは消える。`再開待ち`が10秒続くと`capture.<source>.retrying`のエラーになる。spec: `docs/superpowers/specs/2026-11-19-error-indicator-design.md`（末尾の実装で決めたことが正）
 - 入力機器: 常に`--input-device`を渡し、保存値が無ければ`BuiltInMicrophoneDevice`。Continuity Capture（`ccwd` / `ccwl`）の機器は選択肢と自動追随から除く。OSの既定への追随はしない（AirPodsはパネルで選んだ時だけ）。pin先が切れたら録音を止めずOS既定へ落ち、表示も「既定」に戻る（前回のpinは覚えない）。内蔵マイクが既定の経路で、収録中にOSの既定をiPhoneのマイクへ替えても、segの`input.name`は内蔵のまま音声が続く
