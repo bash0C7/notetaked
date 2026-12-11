@@ -27,9 +27,9 @@ public actor WatchRecordingIngest {
         /// 収録のライブ処理を始める。`prefix`は決めたprefix、`chunk`はその収録で最初に届いた小片。
         /// 投げたら`retryLater`にする（認識の資材が無い時など）
         public var openLive: @Sendable (_ prefix: String, _ chunk: WatchChunkMetadata) async throws -> LiveRecordingSession
-        /// 収録を閉じた時。`pipeline`は止めた後のライブ処理（再起動で失われていればnil）。
+        /// 収録を閉じた時。`liveSession`は止めた後のライブ処理（再起動で失われていればnil）。
         /// 呼び出し側は、合成の残りを待ち終えてから確定を始める
-        public var closed: @Sendable (_ prefix: String, _ pipeline: LiveRecordingSession?, _ reason: WatchRecordingCloseReason) async -> Void
+        public var closed: @Sendable (_ prefix: String, _ liveSession: LiveRecordingSession?, _ reason: WatchRecordingCloseReason) async -> Void
         public var report: @Sendable (_ token: String, _ outcome: WatchChunkOutcome) -> Void
         /// 本文を含めない診断の文
         public var log: @Sendable (String) -> Void
@@ -78,12 +78,12 @@ public actor WatchRecordingIngest {
 
     /// ライブで動いている1回の収録。actorの外へ出ない
     private final class Live {
-        let pipeline: LiveRecordingSession
+        let liveSession: LiveRecordingSession
         var sequencer: WatchChunkSequencer
         var held: [Int: WatchChunkInput] = [:]
 
-        init(pipeline: LiveRecordingSession, sequencer: WatchChunkSequencer) {
-            self.pipeline = pipeline
+        init(liveSession: LiveRecordingSession, sequencer: WatchChunkSequencer) {
+            self.liveSession = liveSession
             self.sequencer = sequencer
         }
     }
@@ -273,21 +273,21 @@ public actor WatchRecordingIngest {
             configuration.report(input.token, .discarded("空の小片"))
             return
         }
-        let before = await target.pipeline.checkpoint()
+        let before = await target.liveSession.checkpoint()
         var offset = 0
         while offset < samples.count {
             let end = min(offset + configuration.sliceSamples, samples.count)
             let startMS = meta.startAtMS + CapturePCM.ms(forSamples: Int64(offset))
-            guard await target.pipeline.feed(samples: Array(samples[offset..<end]), bufferStartMS: startMS) != nil
+            guard await target.liveSession.feed(samples: Array(samples[offset..<end]), bufferStartMS: startMS) != nil
             else {
                 configuration.log("小片\(meta.session)/\(meta.index)の生音声を書けません")
-                if let before { await target.pipeline.rollback(to: before) }
+                if let before { await target.liveSession.rollback(to: before) }
                 configuration.report(input.token, .failed("生音声を書けません"))
                 return
             }
             offset = end
         }
-        markReceived(meta, key: key, commit: await target.pipeline.checkpoint())
+        markReceived(meta, key: key, commit: await target.liveSession.checkpoint())
         configuration.report(input.token, .processed)
     }
 
@@ -347,8 +347,8 @@ public actor WatchRecordingIngest {
 
     private func close(session: String, reason: WatchRecordingCloseReason) async {
         guard var state = book[session], !state.isClosed else { return }
-        let pipeline = live.removeValue(forKey: session)?.pipeline
-        await pipeline?.stop()
+        let liveSession = live.removeValue(forKey: session)?.liveSession
+        await liveSession?.stop()
         state.closedAtMS = configuration.nowMS()
         state.closeReason = reason
         book[session] = state
@@ -362,7 +362,7 @@ public actor WatchRecordingIngest {
         configuration.log(
             "\(state.prefix): Watchの収録を閉じました（\(reason.rawValue)、\(state.assembly.orderedIndexes.count)小片"
                 + (missing.isEmpty ? "" : "、欠番\(missing)") + "）")
-        await configuration.closed(state.prefix, pipeline, reason)
+        await configuration.closed(state.prefix, liveSession, reason)
     }
 
     // MARK: - 状態
@@ -370,13 +370,13 @@ public actor WatchRecordingIngest {
     private func liveFor(session: String, first: WatchChunkMetadata) async throws -> Live {
         if let existing = live[session] { return existing }
         guard let state = book[session] else { throw WatchRecordingIngestError.unknownSession(session) }
-        let pipeline = try await configuration.openLive(state.prefix, first)
+        let liveSession = try await configuration.openLive(state.prefix, first)
         // 前のprocessが小片の途中で落ちていたら、書きかけの音声を、足し終えた位置まで戻す
-        if let commit = state.rawCommit { await pipeline.rollback(to: commit) }
+        if let commit = state.rawCommit { await liveSession.rollback(to: commit) }
         // 閉じた収録から分かれた収録（`~late`）は、途中の番号から始まるので、最初に届いた小片の番号から流す
         let next = state.assembly.orderedIndexes.last.map { $0 + 1 } ?? (session.contains("~") ? first.index : 0)
         let created = Live(
-            pipeline: pipeline,
+            liveSession: liveSession,
             sequencer: WatchChunkSequencer(
                 maxPending: 3, maxPendingAgeMS: configuration.maxPendingAgeMS, startingAt: next))
         live[session] = created

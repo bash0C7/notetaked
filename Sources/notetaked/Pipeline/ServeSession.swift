@@ -28,8 +28,9 @@ actor ServeSession {
         /// 認識の系統。Dの資材を用意できなければ`.single`
         var mode: DualLiveRecognizer.Mode = .dual
         /// 端末で1つの合成の入口。serveの寿命で1つなので、区切りの後も直前の発話の文脈が続く。
+        /// 呼び出し側が必ず渡す（既定で作ると、別のgateと待ち行列ができてしまう）。
         /// modelが無ければ（Apple Intelligenceが無効）全ての発話を`.kept(.unavailable)`にする
-        var fusion = FusionService(model: { nil })
+        var fusion: FusionService
         /// 合成へ渡す用語集。収録の始めに引く（過去の話者の名前を、次の収録から反映するため）
         var glossary: @Sendable () -> Glossary = { Glossary() }
         /// 収録を閉じる時に、残った合成を待つ上限。応答しないmodelで、停止や区切りが長引かないようにする
@@ -49,10 +50,6 @@ actor ServeSession {
         let restored: (reconciler: Reconciler, lastSeq: Int)?
         /// serveの再起動で引き継いだ収録
         let resuming: Bool
-    }
-
-    private struct PreparedRecording {
-        let prefix: String
     }
 
     private let outputDirectory: URL
@@ -98,7 +95,7 @@ actor ServeSession {
     init(
         outputDirectory: URL, owner: String, sourceOption: SourceOption, locale: Locale,
         control: StdioControl, device: DeviceIdentity, archive: SessionArchive, finalizer: FinalizeQueue,
-        inputDeviceUID: String? = nil, liveConfig: LiveConfig = LiveConfig()
+        inputDeviceUID: String? = nil, liveConfig: LiveConfig
     ) {
         self.outputDirectory = outputDirectory
         self.owner = owner
@@ -141,11 +138,11 @@ actor ServeSession {
         let restored = records.map { Reconciler.restore(from: $0, device: device.id) }
         // 失敗は`prepareRecording`が伝え、望む状態を停止へ戻す。"resumed"のlogは、ライブ処理が始まってから出る
         guard
-            let prepared = await prepareRecording(
+            let prefix = await prepareRecording(
                 prefix: recording.prefix, sessionDirectory: URL(fileURLWithPath: recording.directory),
                 startAtEnd: restored != nil, keepingCapture: false, restored: restored, resuming: true)
         else { return }
-        await scheduleBegin(prepared)
+        await scheduleBegin(prefix: prefix)
     }
 
     /// 再起動の前に生音声のディレクトリが消えていても、段階2が出力先を辿れるよう`session.json`を書き直す
@@ -200,8 +197,8 @@ actor ServeSession {
             return
         }
         // 成功した時の`.status`は`prepareRecording`が送る
-        if let prepared = await startNewRecording(keepingCapture: false) {
-            await scheduleBegin(prepared)
+        if let prefix = await startNewRecording(keepingCapture: false) {
+            await scheduleBegin(prefix: prefix)
         }
     }
 
@@ -210,7 +207,7 @@ actor ServeSession {
     /// 前の収録を閉じ終えてから`scheduleBegin`が裏で始める（同じ`archive`を使うため）。
     /// `keepingCapture`は区切りの時だけtrue。取り込みの状態と入力機器を引き継ぎ、表示が途切れないようにする。
     /// 失敗したら、伝えて望む状態を停止へ戻し、nilを返す
-    private func startNewRecording(keepingCapture: Bool) async -> PreparedRecording? {
+    private func startNewRecording(keepingCapture: Bool) async -> String? {
         var date = Date()
         while SessionStore.prefix(for: date, timeZone: .current) == lastPrefix {
             date.addTimeInterval(1)
@@ -246,7 +243,7 @@ actor ServeSession {
     private func prepareRecording(
         prefix: String, sessionDirectory: URL, startAtEnd: Bool, keepingCapture: Bool,
         restored: (reconciler: Reconciler, lastSeq: Int)?, resuming: Bool = false
-    ) async -> PreparedRecording? {
+    ) async -> String? {
         let glossary = liveConfig.glossary()
         let lanes: [SourceLane]
         do {
@@ -268,7 +265,7 @@ actor ServeSession {
         captureWatcher.beginRecording(keepingSnapshot: keepingCapture)
         await control.send(.status(statusEvent()))
         ensureCaptureWatch()
-        return PreparedRecording(prefix: prefix)
+        return prefix
     }
 
     /// 生音声はcapture-daemonが書くので、laneは書かずに読む（`.tail`）。
@@ -295,8 +292,7 @@ actor ServeSession {
     /// ライブ処理を始める仕事を、前の収録を閉じ終えた後に行うよう登録する。
     /// 閉じ終える前に始めると、同じ`archive`の`current`を取り違える。lane（生音声を先頭から読む）は
     /// 始めるのが遅れても、音声を取りこぼさない
-    private func scheduleBegin(_ prepared: PreparedRecording) async {
-        let prefix = prepared.prefix
+    private func scheduleBegin(prefix: String) async {
         await lifecycle.enqueue { [weak self] in await self?.beginLive(prefix: prefix) }
     }
 
@@ -307,7 +303,8 @@ actor ServeSession {
                 configuration: .init(
                     prefix: prefix, outputDirectory: outputDirectory, platform: .mac, deviceID: device.id,
                     deviceName: device.name, owner: owner, glossary: material.glossary,
-                    drainTimeout: liveConfig.drainTimeout),
+                    drainTimeout: liveConfig.drainTimeout,
+                    startedAt: SessionStore.date(fromPrefix: prefix, timeZone: .current)),
                 lanes: material.lanes, archive: archive, fusion: liveConfig.fusion)
             if let restored = material.restored {
                 try await session.restore(reconciler: restored.reconciler, seq: restored.lastSeq)
@@ -561,12 +558,12 @@ actor ServeSession {
         }
         currentPrefix = nil
         recording = false
-        let prepared = await startNewRecording(keepingCapture: true)
+        let newPrefix = await startNewRecording(keepingCapture: true)
         // 旧収録を閉じるのが先（新しい収録のライブ処理は、その後に始まる）。失敗しても、旧収録は必ず閉じて確定へ回す
         await scheduleClose(prefix: oldPrefix)
-        if let prepared {
-            await scheduleBegin(prepared)
-            await control.send(.log("rotated \(oldPrefix) -> \(prepared.prefix)"))
+        if let newPrefix {
+            await scheduleBegin(prefix: newPrefix)
+            await control.send(.log("rotated \(oldPrefix) -> \(newPrefix)"))
         } else {
             captureStatuses = []
             micInput = nil

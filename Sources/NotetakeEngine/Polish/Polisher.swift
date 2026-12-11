@@ -38,10 +38,14 @@ public enum Polisher {
 
     /// 1 chunkをFoundation Modelsで整形する。失敗した場合は`log`へ1行出してnilを返す
     /// （失敗の文言は発話の本文を含めない。chunkの番号とエラーの型・説明だけ）。
-    public static func polish(
-        chunk: PolishChunk, index: Int, log: @Sendable (String) -> Void = Polisher.writeToStandardError
+    /// - Parameter model: 使う`SystemLanguageModel`。nilなら既定のmodel（Macの`notetaked polish`）
+    static func polish(
+        chunk: PolishChunk, index: Int, model: SystemLanguageModel?,
+        log: @Sendable (String) -> Void = Polisher.writeToStandardError
     ) async -> [(speaker: String, text: String)]? {
-        let session = LanguageModelSession(instructions: instructions)
+        let session =
+            model.map { LanguageModelSession(model: $0, instructions: instructions) }
+            ?? LanguageModelSession(instructions: instructions)
         let prompt = makePrompt(for: chunk)
         do {
             let response = try await session.respond(to: prompt, generating: PolishedChunkOutput.self)
@@ -80,9 +84,9 @@ public enum Polisher {
 
     /// `<prefix>.timed.jsonl`を整形して`outputURL`（`<prefix>.polished.md`）へ原子的に書く。
     /// 発話が無ければ空のファイルを書く。chunkの整形に失敗した部分・`chunkTimeout`を過ぎた部分は原文のまま残る（`PolishChunker.merge`）
-    /// - Parameter fusion: 渡すと、chunkごとの呼び出しを二段目の合成と同じ規則で`FusionService`に通す（ライブの合成を優先し、
-    ///   modelを同時に呼ばない。iPhoneはライブと同じprocess・同じmodelのため）。nilなら（Macの`notetaked polish`）
-    ///   譲り合わず、従来と同じに動く
+    /// - Parameter fusion: 渡すと、chunkごとの呼び出しを二段目の合成と同じ規則で`FusionService`に通し（ライブの合成を優先し、
+    ///   modelを同時に呼ばない）、合成と同じ`SystemLanguageModel`で整形する（iPhoneはライブと同じprocess・同じmodelのため）。
+    ///   nilなら（Macの`notetaked polish`は別process）譲り合わず、既定のmodelで動く
     /// - Parameter progress: 終えたchunk数と全chunk数
     @discardableResult
     public static func polishFile(
@@ -92,10 +96,11 @@ public enum Polisher {
         log: @escaping @Sendable (String) -> Void = Polisher.writeToStandardError
     ) async throws -> URL {
         if let reason = availabilityError() { throw PolishError.unavailable(reason) }
+        let model = await fusion?.systemLanguageModel()
         return try await polishFile(
             timedURL: timedURL, outputURL: outputURL, maxCharacters: maxCharacters, timeZone: timeZone, fusion: fusion,
             chunkTimeout: chunkTimeout,
-            polishChunk: { chunk, index in await polish(chunk: chunk, index: index, log: log) }, progress: progress,
+            polishChunk: { chunk, index in await polish(chunk: chunk, index: index, model: model, log: log) }, progress: progress,
             log: log)
     }
 

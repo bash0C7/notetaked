@@ -3,34 +3,6 @@ import Foundation
 import NotetakeCore
 import Synchronization
 
-// MARK: - QueueDepthCounter
-
-/// tapが積んだ未処理のbuffer数。tapのclosure（audio thread）は`yield`の直前に`increment()`だけを呼び、
-/// feedTaskがbufferを受けたら`decrement()`する。ロックを取らずにaudio threadから触れるよう`Atomic`にする
-final class QueueDepthCounter: Sendable {
-    private let count = Atomic<Int>(0)
-
-    func increment() {
-        count.add(1, ordering: .relaxed)
-    }
-
-    func decrement() {
-        count.subtract(1, ordering: .relaxed)
-    }
-
-    var value: Int {
-        count.load(ordering: .relaxed)
-    }
-}
-
-// MARK: - ChunkWriter
-
-/// `ChunkWriter.append`へ渡す、小片の要約に足す値
-struct ChunkAppendContext: Sendable {
-    let batteryLevel: Double?
-    let queueDepth: Int
-}
-
 /// 現在の小片ファイルへPCM bufferを直列に書き込み、累積frame数が`chunkDurationSeconds`分に達したら
 /// 閉じて次のファイルへrotateする。小片は開いた時点でsidecar（未完了）を書き、閉じた時に完了へ書き直す。
 /// 閉じた小片の転送は呼び出し側（`WatchRecorder.chunkClosed`）が行う。
@@ -258,15 +230,5 @@ actor ChunkWriter {
             durationMS: durationMS, metadataJSON: json)
         guard let data = try? JSONEncoder().encode(sidecar) else { return }
         try? data.write(to: ChunkFiles.sidecarURL(for: url), options: .atomic)
-    }
-}
-
-// MARK: - ChunkTransfer
-
-/// 転送完了後の後始末。`WCSession`のAPI自体はスレッドセーフなのでactor化不要。
-enum ChunkTransfer {
-    static func cleanup(fileURL: URL) {
-        try? FileManager.default.removeItem(at: fileURL)
-        try? FileManager.default.removeItem(at: ChunkFiles.sidecarURL(for: fileURL))
     }
 }

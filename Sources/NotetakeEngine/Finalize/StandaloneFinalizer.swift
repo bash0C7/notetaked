@@ -126,14 +126,9 @@ public actor StandaloneFinalizer {
         let output = configuration.outputDirectory
         let records = try await archive.readRecords(prefix: prefix, in: output)
         let resultURL = CaptureSessionPaths.finalizeResultURL(sessionDirectory: captureDirectory)
-        let run: Int
-        if importOnly {
-            guard let result = try JSONFile.read(FinalizeResult.self, from: resultURL) else {
-                throw StandaloneFinalizerError.resultMissing(prefix)
-            }
-            run = result.run
-        } else {
-            run = (FinalizedRuns.latestRun(in: records, device: info.device) ?? 0) + 1
+        let run = try FirstStageCommit.run(
+            importOnly: importOnly, prefix: prefix, records: records, device: info.device, resultURL: resultURL)
+        if !importOnly {
             let notices = NoticeCollector()
             progress(FinalizeUpdate(stage: .recognition, fraction: 0, detail: "認識の準備中"))
             defer { writeNotices(notices.all, captureDirectory: captureDirectory) }

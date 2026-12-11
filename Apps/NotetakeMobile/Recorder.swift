@@ -9,8 +9,8 @@ enum RecorderError: Error {
     case microphoneUnavailable
 }
 
-/// マイク入力（AVCaptureSession）→ 16kHz mono → `LiveRecordingSession`（生音声の保存と、2系統の文字起こし）をつなぐiPhone側のpipeline。
-/// 空間収録（FOA）対応機材ではW chをpipelineへ、4chをDirectionEstimatorへ流し、発話ごとの方位と、
+/// マイク入力（AVCaptureSession）→ 16kHz mono → `LiveRecordingSession`（生音声の保存と、2系統の文字起こし）をつなぐiPhone側のマイク収録。
+/// 空間収録（FOA）対応機材ではW chを`LiveRecordingSession`へ、4chをDirectionEstimatorへ流し、発話ごとの方位と、
 /// 1秒ごとの方位（生音声のmetaの`direction`行）を作る
 @available(iOS 26, *)
 actor Recorder {
@@ -59,12 +59,12 @@ actor Recorder {
     private var delegate: SampleDelegate?
     private let queue = DispatchQueue(label: "io.github.bash0c7.notetake.capture")
     /// 収録中のライブ処理。区切りで新しいものへ替わる
-    private var pipeline: LiveRecordingSession?
+    private var liveSession: LiveRecordingSession?
     /// 取り込みformat → 16kHz mono Float32（非FOA時）、または W ch のmono float → 16kHz mono Float32（FOA時）
     private var converter: AudioConverter?
     private var estimator = DirectionEstimator()
     private var input = InputDevice(name: "iPhone", uid: "", spatial: false)
-    /// 方位の行を作る1秒の窓の先頭（生音声のsample番号と壁時計）。pipelineが替わったら捨てる
+    /// 方位の行を作る1秒の窓の先頭（生音声のsample番号と壁時計）。liveSessionが替わったら捨てる
     private var directionWindow: (sample: Int64, startMS: Int64)?
     private static let directionWindowSamples: Int64 = 16_000
     private var lastLevelDBFS: Double = -120
@@ -82,7 +82,7 @@ actor Recorder {
 
     func currentInput() -> InputDevice { input }
 
-    /// 発話ごとの方位を求める口。pipelineが発話の壁時計の範囲を渡す。空間収録でなければnil
+    /// 発話ごとの方位を求める口。liveSessionが発話の壁時計の範囲を渡す。空間収録でなければnil
     private func direction(startMS: Int64, endMS: Int64) -> Direction? {
         input.spatial ? estimator.direction(from: startMS, to: endMS) : nil
     }
@@ -91,13 +91,13 @@ actor Recorder {
         { start, end in await self.direction(startMS: start, endMS: end) }
     }
 
-    /// マイクを開いて収録を始める。`makePipeline`は、開いた入力機器と方位の口を受け取り、始め終えた
-    /// `LiveRecordingSession`を返す（失敗したら投げる）。戻り値は始めたpipeline。
+    /// マイクを開いて収録を始める。`makeLiveSession`は、開いた入力機器と方位の口を受け取り、始め終えた
+    /// `LiveRecordingSession`を返す（失敗したら投げる）。戻り値は始めたliveSession。
     /// `mixWithOthers`は、Watch受信モードの無音再生が動いている時に真にする。`AVCaptureSession`が組むaudio session
     /// （PlayAndRecord）を、無音再生を止めずに両立させる（理由は`WatchListener`）
     func start(
         mixWithOthers: Bool = false,
-        makePipeline: @Sendable (InputDevice, @escaping @Sendable (Int64, Int64) async -> Direction?) async throws
+        makeLiveSession: @Sendable (InputDevice, @escaping @Sendable (Int64, Int64) async -> Direction?) async throws
             -> LiveRecordingSession,
         onLevel: @escaping @Sendable (Int64, Double) -> Void
     ) async throws -> LiveRecordingSession {
@@ -112,8 +112,8 @@ actor Recorder {
         input = InputDevice(name: microphone.localizedName, uid: microphone.uniqueID, spatial: spatial)
         Diag.log("recorder: input=\(microphone.localizedName) spatial=\(spatial)")
 
-        let pipeline = try await makePipeline(input, directionProvider())
-        self.pipeline = pipeline
+        let liveSession = try await makeLiveSession(input, directionProvider())
+        self.liveSession = liveSession
         self.converter = nil
         self.estimator = DirectionEstimator()
         self.directionWindow = nil
@@ -139,8 +139,8 @@ actor Recorder {
             session.commitConfiguration()
             bufferContinuation.finish()
             self.bufferContinuation = nil
-            self.pipeline = nil
-            await pipeline.abort()
+            self.liveSession = nil
+            await liveSession.abort()
             throw RecorderError.microphoneUnavailable
         }
         session.addInput(deviceInput)
@@ -161,25 +161,25 @@ actor Recorder {
                 await self.ingest(captured.buffer)
             }
         }
-        return pipeline
+        return liveSession
     }
 
-    /// マイクを止めずに、収録を新しいpipelineへ切り替える。新しいpipelineを始めてから切り替えるので、
-    /// 切り替えの間の音声は古い方へ入り、欠けない。古いpipelineは閉じて（残りの合成は裏で待つ）返す
+    /// マイクを止めずに、収録を新しいliveSessionへ切り替える。新しいliveSessionを始めてから切り替えるので、
+    /// 切り替えの間の音声は古い方へ入り、欠けない。古いliveSessionは閉じて（残りの合成は裏で待つ）返す
     func rotate(
-        makePipeline: @Sendable (InputDevice, @escaping @Sendable (Int64, Int64) async -> Direction?) async throws
+        makeLiveSession: @Sendable (InputDevice, @escaping @Sendable (Int64, Int64) async -> Direction?) async throws
             -> LiveRecordingSession
     ) async throws -> (closed: LiveRecordingSession, started: LiveRecordingSession) {
-        guard session != nil, let old = pipeline else { throw RecorderError.notRunning }
-        let started = try await makePipeline(input, directionProvider())
+        guard session != nil, let old = liveSession else { throw RecorderError.notRunning }
+        let started = try await makeLiveSession(input, directionProvider())
         // `ingest`は`await`の間に再入されるので、切り替えは1つの同期の区間で行う
-        pipeline = started
+        liveSession = started
         directionWindow = nil
         await old.stop()
         return (old, started)
     }
 
-    /// マイクを止め、収録を閉じる。閉じたpipelineを返す（残りの合成の待ちは`settled()`）
+    /// マイクを止め、収録を閉じる。閉じたliveSessionを返す（残りの合成の待ちは`settled()`）
     func stop() async -> LiveRecordingSession? {
         guard let session else { return nil }
         session.stopRunning()
@@ -191,18 +191,18 @@ actor Recorder {
         await feedTask?.value
         feedTask = nil
 
-        let pipeline = self.pipeline
-        self.pipeline = nil
+        let liveSession = self.liveSession
+        self.liveSession = nil
         self.converter = nil
         self.onLevel = nil
         self.lastLevelNotifyAt = nil
         self.directionWindow = nil
-        await pipeline?.stop()
-        return pipeline
+        await liveSession?.stop()
+        return liveSession
     }
 
     private func ingest(_ buffer: sending AVAudioPCMBuffer) async {
-        guard let pipeline else { return }
+        guard let liveSession else { return }
 
         let monoSource: AVAudioPCMBuffer
         var foaChannels: (w: [Float], y: [Float], x: [Float])?
@@ -261,17 +261,17 @@ actor Recorder {
         }
         if ingestCount % 200 == 0 { Diag.log("recorder: fed frames=\(samples.count) dbfs=\(lastLevelDBFS)") }
         ingestCount += 1
-        guard let first = await pipeline.feed(samples: samples, bufferStartMS: startMS) else { return }
-        // feedの間に区切りで別のpipelineへ替わっていたら、番号の違う窓へ足さない
-        guard pipeline === self.pipeline, input.spatial else { return }
+        guard let first = await liveSession.feed(samples: samples, bufferStartMS: startMS) else { return }
+        // feedの間に区切りで別のliveSessionへ替わっていたら、番号の違う窓へ足さない
+        guard liveSession === self.liveSession, input.spatial else { return }
         await noteDirectionWindow(
-            to: pipeline, firstSample: first, sampleCount: Int64(samples.count), startMS: startMS, endMS: nowMS)
+            to: liveSession, firstSample: first, sampleCount: Int64(samples.count), startMS: startMS, endMS: nowMS)
     }
 
     /// 1秒ごとに、その窓の水平方位を生音声のmetaへ足す（収録後の確定が、発話の時間範囲の方位を作る材料）。
     /// 発話ごとの方位の問い合わせは古いフレームを捨てるので、窓の問い合わせは複製で行う
     private func noteDirectionWindow(
-        to pipeline: LiveRecordingSession, firstSample: Int64, sampleCount: Int64, startMS: Int64, endMS: Int64
+        to liveSession: LiveRecordingSession, firstSample: Int64, sampleCount: Int64, startMS: Int64, endMS: Int64
     ) async {
         let window = directionWindow ?? (sample: firstSample, startMS: startMS)
         directionWindow = window
@@ -280,7 +280,7 @@ actor Recorder {
         directionWindow = nil
         var probe = estimator
         guard let direction = probe.direction(from: window.startMS, to: endMS) else { return }
-        await pipeline.noteDirection(sample: window.sample, endSample: end, direction: direction)
+        await liveSession.noteDirection(sample: window.sample, endSample: end, direction: direction)
     }
 
     /// FOA 4ch buffer（ACN順: 0=W, 1=Y, 2=Z, 3=X）から、平置き（画面上向き）を前提に

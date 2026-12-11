@@ -814,6 +814,26 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 2)
     }
 
+    func testFirstStageRunIsTheNextRunAfterTheFinalizedOnesAndImportOnlyTakesTheRunOfTheResult() async throws {
+        let prefix = try await record()
+        let captureDirectory = captureRoot.appendingPathComponent(prefix)
+        let resultURL = CaptureSessionPaths.finalizeResultURL(sessionDirectory: captureDirectory)
+        let info = try sessionInfo(prefix)
+
+        XCTAssertEqual(
+            try FirstStageCommit.run(
+                importOnly: false, prefix: prefix, records: [], device: info.device, resultURL: resultURL), 1)
+        XCTAssertThrowsError(
+            try FirstStageCommit.run(
+                importOnly: true, prefix: prefix, records: [], device: info.device, resultURL: resultURL)
+        ) { XCTAssertEqual($0 as? StandaloneFinalizerError, .resultMissing(prefix), "結果が無い取り込みだけは、結果が無いと伝える") }
+
+        try await writeFirstStageResult(prefix: prefix, run: 3)
+        XCTAssertEqual(
+            try FirstStageCommit.run(
+                importOnly: true, prefix: prefix, records: [], device: info.device, resultURL: resultURL), 3)
+    }
+
     func testStageTwoRunnerFusesTheRemainingLinesAndReportsTheRunAndTheRevisionCount() async throws {
         let prefix = try await record()
         let target = finalizer(fakeEngines())

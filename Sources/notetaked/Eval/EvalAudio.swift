@@ -119,23 +119,17 @@ enum EvalAudio {
     /// 音声を実時間の速さで`DualLiveRecognizer.feed`する。終わった後も実時間で無音を流して結果を待ち、
     /// 待ち終えた時点の記録だけを計測値（CERの文を含む）にする。その後の`finish()`は片付けのためで、
     /// 強制された確定を数えると、発話中の遅れではなく終了処理の時刻が値になってしまうため。
-    /// 確定ごとの合成は、serveと同じく`FusionWorker`へ渡す
+    /// 確定ごとの合成は、serveと同じく`FusionService`へ渡す
     static func runLive(samples: [Float], locale: Locale, glossary: Glossary, model: FusionModel?) async throws
         -> LiveResult
     {
         let transcriber = try await DualLiveRecognizer(locale: locale, glossary: glossary, mode: .dual)
         let converter = try AudioConverter(from: PCMBuffer.captureFormat(), to: transcriber.inputFormat)
         let outputs = try await transcriber.start()
-        let worker = FusionWorker(model: model)
+        let fusion = FusionService(model: { model })
         let clock = ContinuousClock()
         let started = clock.now
         let arrivals = Arrivals()
-        let outcomeCollector = Task {
-            for await result in worker.outcomes {
-                arrivals.recordOutcome(id: result.id, result.outcome, at: clock.now)
-                FileHandle.standardError.write(Data("eval: L2 \(describe(result.outcome))\n".utf8))
-            }
-        }
         let collector = Task {
             for await output in outputs {
                 switch output {
@@ -145,10 +139,14 @@ enum EvalAudio {
                     arrivals.recordPrimary(id: id, text: candidate.text, at: clock.now)
                 case .candidatesReady(let id, let primary, let secondaries):
                     arrivals.recordReady()
-                    await worker.submit(
+                    await fusion.submit(
                         id: id,
                         request: FusionRequest(primary: primary, secondaries: secondaries, glossary: glossary.all),
-                        priority: .mic)
+                        priority: .mic
+                    ) { outcome in
+                        arrivals.recordOutcome(id: id, outcome, at: clock.now)
+                        FileHandle.standardError.write(Data("eval: L2 \(describe(outcome))\n".utf8))
+                    }
                 case .log(let message):
                     FileHandle.standardError.write(Data("eval: \(message)\n".utf8))
                 case .error(let message):
@@ -194,11 +192,10 @@ enum EvalAudio {
             measured = arrivals.snapshot()
             try await transcriber.finish()
             await collector.value
-            await worker.finish()
-            await outcomeCollector.value
+            // 出した合成の結果が全て届くまで待つ（1件ごとにmodelの待ちの上限がある）
+            while arrivals.snapshot().awaitingOutcome > 0 { try await Task.sleep(for: .milliseconds(20)) }
         } catch {
             collector.cancel()
-            outcomeCollector.cancel()
             await transcriber.cancel()
             throw error
         }

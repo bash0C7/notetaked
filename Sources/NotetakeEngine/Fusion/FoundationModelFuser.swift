@@ -36,6 +36,9 @@ public struct FoundationModelFuser: FusionModel {
 
     private let model: SystemLanguageModel
 
+    /// 整形（`Polisher`）が同じ`SystemLanguageModel`・guardrailsで`LanguageModelSession`を作るための口
+    var languageModel: SystemLanguageModel { model }
+
     private init(model: SystemLanguageModel) {
         self.model = model
     }
@@ -94,6 +97,15 @@ public struct FoundationModelFuser: FusionModel {
             line += "（他の読み: \(candidate.alternatives.joined(separator: " / "))）"
         }
         return line
+    }
+}
+
+@available(macOS 26, iOS 26, *)
+extension FusionService {
+    /// 合成と同じ`SystemLanguageModel`。端末で1つにして整形がmodelを分けないための口。
+    /// 使えない間と、`FoundationModelFuser`以外のmodel（テストの偽物）の時はnil
+    func systemLanguageModel() async -> SystemLanguageModel? {
+        (await currentModel() as? FoundationModelFuser)?.languageModel
     }
 }
 #endif

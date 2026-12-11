@@ -30,7 +30,7 @@ final class WatchRelayCoordinator {
 
     @ObservationIgnored weak var delegate: (any WatchRelayCoordinatorDelegate)?
     private let finalizer: MobileFinalizer
-    private let livePipeline: MobileLivePipeline
+    private let liveSessions: MobileLiveSessionFactory
     private let wake: WatchWakeTaskController
     /// 受け取り箱の列は`start`で作る。`wake`は列の残りの数を、列ができる前から問える箱を通して読む
     private let intakeBox = IntakeBox()
@@ -47,9 +47,9 @@ final class WatchRelayCoordinator {
     private var tracker = WatchStatusTracker()
     private var deviceNames: [String: String] = [:]
 
-    init(finalizer: MobileFinalizer, livePipeline: MobileLivePipeline) {
+    init(finalizer: MobileFinalizer, liveSessions: MobileLiveSessionFactory) {
         self.finalizer = finalizer
-        self.livePipeline = livePipeline
+        self.liveSessions = liveSessions
         let intakeBox = intakeBox
         wake = WatchWakeTaskController(intakeBacklog: { intakeBox.backlog })
         if let data = try? Data(contentsOf: DiagnosticsStore.watchStatusURL()),
@@ -80,7 +80,7 @@ final class WatchRelayCoordinator {
         self.delegate = delegate
         let box = WeakBox(self)
         let store = inboxStore
-        let livePipeline = livePipeline
+        let liveSessions = liveSessions
         let outputDirectory = MobileRecordingStore.documentsDirectory()
         let captureRoot = MobileRecordingStore.captureRoot()
         // 受け取り箱の列は`relay`をfeederに作る。`intake`はWatchのライブ処理を始める時に、まとめて届いたか（遅れ）を見る
@@ -100,25 +100,25 @@ final class WatchRelayCoordinator {
                             atPath: SessionFiles.timedURL(prefix: prefix, directory: outputDirectory).path)
                 },
                 openLive: { prefix, chunk in
-                    let preparation = try await livePipeline.prepare(locale: MobileLivePipeline.locale)
+                    let preparation = try await liveSessions.prepare(locale: MobileLiveSessionFactory.locale)
                     // 小片はまとめて届く（実時間より速い）ので、溜まっている時は1系統へ降格して負荷を抑える。
                     // 確定（L3）は2系統のまま
                     let mode: DualLiveRecognizer.Mode =
                         intakeBox.backlog >= Self.singleBacklog ? .single : preparation.mode
                     for notice in preparation.notices { Diag.log("watch live: \(notice)") }
-                    let pipeline = try await livePipeline.open(
+                    let liveSession = try await liveSessions.open(
                         prefix: prefix, source: .watch, platform: .watchos, owner: chunk.owner,
                         deviceID: chunk.device, deviceName: chunk.deviceName,
                         input: InputDevice(name: "Apple Watch", uid: chunk.device, spatial: false),
-                        locale: MobileLivePipeline.locale, mode: mode, direction: nil)
-                    let events = pipeline.events
+                        locale: MobileLiveSessionFactory.locale, mode: mode, direction: nil)
+                    let events = liveSession.events
                     Task { @MainActor in
                         for await event in events { box.value?.handleLive(event) }
                     }
-                    return pipeline
+                    return liveSession
                 },
-                closed: { prefix, pipeline, _ in
-                    await MainActor.run { box.value?.recordingClosed(prefix: prefix, pipeline: pipeline) }
+                closed: { prefix, liveSession, _ in
+                    await MainActor.run { box.value?.recordingClosed(prefix: prefix, liveSession: liveSession) }
                 },
                 report: { token, outcome in
                     // 受け取り箱の1件は`apply`で消えうるので、計測の記録に使う値を先に読む
@@ -218,10 +218,10 @@ final class WatchRelayCoordinator {
         case .log(let message):
             Diag.log("watch live: \(message)")
         case .error(let failure):
-            if failure.operation == .fusionWrite {
-                Diag.log("watch live: \(failure.message)")
-            } else {
+            if failure.operation.isShownAsErrorOnMobile {
                 delegate?.watchRelayFailed(failure.message)
+            } else {
+                Diag.log("watch live: \(failure.message)")
             }
         }
     }
@@ -238,10 +238,10 @@ final class WatchRelayCoordinator {
 
     /// Watchの収録が閉じた（終わりの印の番号までそろった、または最後の小片から30分たった）時。
     /// ライブの合成の残りを待ち終えてから、小片をつないだ全体で確定（L3）する
-    private func recordingClosed(prefix: String, pipeline: LiveRecordingSession?) {
+    private func recordingClosed(prefix: String, liveSession: LiveRecordingSession?) {
         delegate?.watchRelayChangedRecordings()
         Task { @MainActor in
-            await pipeline?.settled()
+            await liveSession?.settled()
             self.delegate?.watchRelayChangedRecordings()
             self.finalizer.enqueue(prefix: prefix)
             self.finalizer.retryDeferred()

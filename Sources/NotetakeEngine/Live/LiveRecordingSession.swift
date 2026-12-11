@@ -30,14 +30,18 @@ public actor LiveRecordingSession {
         public var deviceName: String
         public var owner: String
         public var glossary: Glossary
-        /// 収録を閉じた後、残った合成を待つ上限。応答しないmodelで`settled()`が長引かないようにする
+        /// 閉じる操作（`stop()`）の開始から、残った合成を待ち終えるまでの上限。laneの出し切りに使った時間も含む。
+        /// 応答しないmodelで`settled()`が長引かないようにする
         public var drainTimeout: Duration
+        /// `session`の`started`にする時刻。nilなら`begin()`の時刻。prefixが収録の開始時刻なので、
+        /// 閉じる前の収録の後始末を待って`begin()`が遅れても、prefixと食い違わせない時に渡す
+        public var startedAt: Date?
         public var now: @Sendable () -> Date
 
         public init(
             prefix: String, outputDirectory: URL, sessionInfoDirectory: URL? = nil, platform: Platform = .ios,
             deviceID: String, deviceName: String, owner: String, glossary: Glossary = Glossary(),
-            drainTimeout: Duration = .seconds(5), now: @escaping @Sendable () -> Date = { Date() }
+            drainTimeout: Duration = .seconds(5), startedAt: Date? = nil, now: @escaping @Sendable () -> Date = { Date() }
         ) {
             self.prefix = prefix
             self.outputDirectory = outputDirectory
@@ -48,6 +52,7 @@ public actor LiveRecordingSession {
             self.owner = owner
             self.glossary = glossary
             self.drainTimeout = drainTimeout
+            self.startedAt = startedAt
             self.now = now
         }
     }
@@ -118,7 +123,7 @@ public actor LiveRecordingSession {
     public func begin() async throws {
         guard phase == .idle else { throw LiveRecordingSessionError.notIdle }
         let configuration = self.configuration
-        let startedMS = Self.ms(configuration.now())
+        let startedMS = Self.ms(configuration.startedAt ?? configuration.now())
         await archive.begin(prefix: configuration.prefix, in: configuration.outputDirectory, livePlatform: configuration.platform)
         do {
             try FileManager.default.createDirectory(at: configuration.outputDirectory, withIntermediateDirectories: true)
@@ -163,7 +168,7 @@ public actor LiveRecordingSession {
         }
     }
 
-    // MARK: - lane への入力
+    // MARK: - laneへの入力
 
     /// 16kHz monoのsampleを、そのlaneの生音声へ書き、文字起こしへ流す。`source`がnilなら、laneが1本の収録のその1本。
     /// 生音声の先頭sampleの番号を返す。書けなかった音声は文字起こしへも流さず、nilを返す。呼び出しは逐次にする
@@ -224,6 +229,7 @@ public actor LiveRecordingSession {
     public func stop() async -> LiveFailure? {
         guard phase == .recording else { return nil }
         phase = .stopping
+        let deadline = ContinuousClock.now.advanced(by: configuration.drainTimeout)
         await withTaskGroup(of: Void.self) { group in
             for lane in lanes { group.addTask { await lane.stop() } }
         }
@@ -241,7 +247,7 @@ public actor LiveRecordingSession {
             fail(failure.operation, failure.message)
             endFailure = failure
         }
-        drainTask = Task { await self.drainFusion() }
+        drainTask = Task { await self.drainFusion(until: deadline) }
         return endFailure
     }
 
@@ -368,9 +374,8 @@ public actor LiveRecordingSession {
         }
     }
 
-    /// 合成の残りを上限まで待つ。上限を過ぎたら取り下げる（残りはL1のまま。収録後の確定（L3）が合成し直す）
-    private func drainFusion() async {
-        let deadline = ContinuousClock.now.advanced(by: configuration.drainTimeout)
+    /// 合成の残りを期限まで待つ。期限を過ぎたら取り下げる（残りはL1のまま。収録後の確定（L3）が合成し直す）
+    private func drainFusion(until deadline: ContinuousClock.Instant) async {
         while !waiting.isEmpty, ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(20))
         }

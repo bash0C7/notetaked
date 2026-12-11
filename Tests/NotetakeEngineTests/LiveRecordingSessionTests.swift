@@ -86,7 +86,7 @@ final class LiveRecordingSessionTests: XCTestCase {
     private func makeRig(
         prefix: String, sources: [Source], fusion: FusionService, drainTimeout: Duration = .seconds(5),
         archive: SessionArchive = SessionArchive(), restoring: (reconciler: Reconciler, lastSeq: Int)? = nil,
-        read: Bool = true
+        read: Bool = true, startedAt: Date? = nil
     ) async throws -> Rig {
         let documents = root.appendingPathComponent("Documents", isDirectory: true)
         let captureDirectory = root.appendingPathComponent("capture/\(prefix)", isDirectory: true)
@@ -95,7 +95,8 @@ final class LiveRecordingSessionTests: XCTestCase {
         let session = try LiveRecordingSession(
             configuration: .init(
                 prefix: prefix, outputDirectory: documents, sessionInfoDirectory: captureDirectory,
-                deviceID: "dev-1", deviceName: "テスト端末", owner: "私", drainTimeout: drainTimeout),
+                deviceID: "dev-1", deviceName: "テスト端末", owner: "私", drainTimeout: drainTimeout,
+                startedAt: startedAt),
             lanes: laneRigs.map(\.lane), archive: archive, fusion: fusion)
         if let restoring { try await session.restore(reconciler: restoring.reconciler, seq: restoring.lastSeq) }
         try await session.begin()
@@ -265,6 +266,13 @@ final class LiveRecordingSessionTests: XCTestCase {
         XCTAssertNil(LiveOperation.rawAudio(.system).serveOperation)
         XCTAssertEqual(LiveOperation.transcription(.system).serveOperation, .liveTranscription(.system))
         XCTAssertEqual(LiveOperation.appendLive.serveOperation, .appendLive)
+    }
+
+    func testOnlyAFusionWriteFailureStaysInTheLogOnMobile() {
+        XCTAssertFalse(LiveOperation.fusionWrite.isShownAsErrorOnMobile, "発話はL1で残るので、画面のエラーにしない")
+        for operation in [LiveOperation.appendLive, .rawAudio(.mic), .transcription(.mic), .endRecording] {
+            XCTAssertTrue(operation.isShownAsErrorOnMobile)
+        }
     }
 
     func testARecognitionThatDiesIsReportedWithThatSourcesTranscriptionKey() async throws {
@@ -453,6 +461,38 @@ final class LiveRecordingSessionTests: XCTestCase {
             "待ちの上限を過ぎたことはlogに残る")
         let final = try String(contentsOf: rig.documents.appendingPathComponent("\(rig.prefix).final.md"), encoding: .utf8)
         XCTAssertTrue(final.contains("modelの中の発話") && !final.contains("modelの中の発話。"))
+    }
+
+    func testTheWaitForFusionResultsEndsOneDrainTimeoutAfterStopBeganEvenWhenLanesTookTimeToFinish() async throws {
+        let model = FakeFusionModel(gateOpen: false) { FusionReply(text: $0.primary.text + "。", basis: .speech) }
+        let rig = try await makeRig(
+            prefix: "2026-12-11_153045-mac", sources: [.mic], fusion: FusionService(model: { model }),
+            drainTimeout: .milliseconds(600))
+        await speak(rig, .mic, "modelの中の発話", index: 0)
+        await model.waitForCalls(1)
+        await rig.lanes[.mic]!.speech.setFinishDelay(.milliseconds(500))
+
+        let started = ContinuousClock.now
+        await rig.session.stop()
+        await rig.session.settled()
+        let elapsed = ContinuousClock.now - started
+
+        XCTAssertLessThan(elapsed, .milliseconds(900), "laneの出し切りに使った時間も、待ちの上限の中に入る（足すと約1100ms）")
+        await model.openGate()
+    }
+
+    func testTheSessionRecordStartsAtTheGivenTimeSoAResumedRecordingKeepsItsPrefixTime() async throws {
+        let startedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let rig = try await makeRig(
+            prefix: "2026-12-11_153045-mac", sources: [.mic], fusion: FusionService(model: { nil }),
+            startedAt: startedAt)
+        await rig.session.stop()
+        await rig.session.settled()
+
+        let started = try rig.records().compactMap { record -> Int64? in
+            if case .session(let session) = record { session.started } else { nil }
+        }
+        XCTAssertEqual(started, [1_800_000_000_000])
     }
 
     func testResultsThatFinishInTimeAreWrittenBeforeSettledReturns() async throws {

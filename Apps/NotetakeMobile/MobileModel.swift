@@ -32,7 +32,7 @@ final class MobileModel {
     var listeningMode: WatchListeningMode { listening.mode }
 
     private let recorder = Recorder()
-    private let livePipeline = MobileLivePipeline()
+    private let liveSessions = MobileLiveSessionFactory()
     /// 収録後の確定（L3の二段）。合成のgateはライブの合成と共有する
     let finalizer: MobileFinalizer
     /// 直前に使った収録のprefix。同じ秒に開始と区切りが重なってもprefixが衝突しないよう、開始時刻をずらすのに使う
@@ -56,10 +56,10 @@ final class MobileModel {
 
     init() {
         let probe = openProbe
-        let finalizer = MobileFinalizer(fusion: livePipeline.fusion, isRecordingOpen: { await probe.isOpen($0) })
+        let finalizer = MobileFinalizer(fusion: liveSessions.fusion, isRecordingOpen: { await probe.isOpen($0) })
         self.finalizer = finalizer
         DiagnosticsStore.migrateFromDocuments()
-        watchRelay = WatchRelayCoordinator(finalizer: finalizer, livePipeline: livePipeline)
+        watchRelay = WatchRelayCoordinator(finalizer: finalizer, liveSessions: liveSessions)
         let box = WeakBox(self)
         probe.bind { prefix in await Self.isRecordingOpen(prefix: prefix, in: box) }
         watchRelay.start(delegate: self)
@@ -133,7 +133,7 @@ final class MobileModel {
             await previous?.value
             var startingPrefix: String?
             do {
-                let preparation = try await self.livePipeline.prepare(locale: MobileLivePipeline.locale)
+                let preparation = try await self.liveSessions.prepare(locale: MobileLiveSessionFactory.locale)
                 self.liveMode = preparation.mode
                 for notice in preparation.notices { Diag.log("live: \(notice)") }
                 // 準備中に停止が押されたら、マイクを開かずに終える
@@ -146,8 +146,8 @@ final class MobileModel {
                 startingPrefix = prefix
                 let started = try await self.recorder.start(
                     mixWithOthers: self.listening.isPlaying,
-                    makePipeline: { input, direction in
-                        try await self.openPipeline(prefix: prefix, input: input, direction: direction)
+                    makeLiveSession: { input, direction in
+                        try await self.openLiveSession(prefix: prefix, input: input, direction: direction)
                     },
                     onLevel: { atMS, dbfs in
                         Task { @MainActor in
@@ -196,13 +196,13 @@ final class MobileModel {
     /// 閉じた収録の合成の残りの待ちを、開始・区切り・停止の列（`lifecycleTask`）の外で行う。列の中で待つと、
     /// 次の操作が最大で待ちの上限（5秒）塞がれる。遅れて届いた結果は、閉じた収録の記録へ足され、
     /// 表示は収録のprefixが表示中のものと一致する時だけ上書きされる（`LiveDisplay`）
-    private func settleInBackground(_ pipeline: LiveRecordingSession) {
+    private func settleInBackground(_ liveSession: LiveRecordingSession) {
         Task { @MainActor in
-            await pipeline.settled()
+            await liveSession.settled()
             self.refreshRecordings()
             // ライブの合成が済んでから確定する（閉じた収録の`timed.jsonl`への書き込みが、確定の取り込みと重ならないように）
-            self.openMicRecordings.closed(pipeline.prefix)
-            self.finalizer.enqueue(prefix: pipeline.prefix)
+            self.openMicRecordings.closed(liveSession.prefix)
+            self.finalizer.enqueue(prefix: liveSession.prefix)
             self.finalizer.retryDeferred()
         }
     }
@@ -219,7 +219,7 @@ final class MobileModel {
                 let prefix = self.nextPrefix()
                 rotatingPrefix = prefix
                 let result = try await self.recorder.rotate { input, direction in
-                    try await self.openPipeline(prefix: prefix, input: input, direction: direction)
+                    try await self.openLiveSession(prefix: prefix, input: input, direction: direction)
                 }
                 self.refreshRecordings()
                 self.settleInBackground(result.closed)
@@ -238,23 +238,23 @@ final class MobileModel {
 
     /// 新しい収録のライブ処理を始め、表示を新しい収録へ切り替える。切り替えた後は古い収録のL2の再送が
     /// 届いても、prefixが違うので表示へ混ぜない
-    private func openPipeline(
+    private func openLiveSession(
         prefix: String, input: InputDevice, direction: @escaping @Sendable (Int64, Int64) async -> Direction?
     ) async throws -> LiveRecordingSession {
         // 開く途中の`session.json`の書き込みも、開いている収録として見せる
         openMicRecordings.opened(prefix)
-        let pipeline: LiveRecordingSession
+        let liveSession: LiveRecordingSession
         do {
-            pipeline = try await livePipeline.open(
+            liveSession = try await liveSessions.open(
                 prefix: prefix, source: .mic, owner: settings.ownerName, deviceID: settings.deviceID,
-                deviceName: settings.deviceName, input: input, locale: MobileLivePipeline.locale, mode: liveMode,
+                deviceName: settings.deviceName, input: input, locale: MobileLiveSessionFactory.locale, mode: liveMode,
                 direction: direction)
         } catch {
             openMicRecordings.closed(prefix)
             throw error
         }
         display.begin(prefix: prefix)
-        let events = pipeline.events
+        let events = liveSession.events
         let box = WeakBox(self)
         Task { @MainActor in
             for await event in events {
@@ -262,7 +262,7 @@ final class MobileModel {
                 model.handle(event, prefix: prefix)
             }
         }
-        return pipeline
+        return liveSession
     }
 
     private func handle(_ event: LiveRecordingEvent, prefix: String) {
@@ -276,11 +276,10 @@ final class MobileModel {
         case .log(let message):
             Diag.log("live: \(message)")
         case .error(let failure):
-            // 合成の結果を書けなくても発話はL1で残るので、画面のエラーにせずlogにとどめる
-            if failure.operation == .fusionWrite {
-                Diag.log("live: \(failure.message)")
-            } else {
+            if failure.operation.isShownAsErrorOnMobile {
                 lastError = failure.message
+            } else {
+                Diag.log("live: \(failure.message)")
             }
         case .recovered:
             break

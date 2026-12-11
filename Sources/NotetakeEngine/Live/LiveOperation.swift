@@ -17,6 +17,12 @@ public enum LiveOperation: Hashable, Sendable {
     /// `serveOperation`には対応が無い
     case endRecording
 
+    /// iPhone（mic収録・Watch収録）が、この操作の失敗を画面のエラーにするか。
+    /// 合成の結果を書けなくても発話はL1で残るので、`fusionWrite`だけはlogにとどめる
+    public var isShownAsErrorOnMobile: Bool {
+        self != .fusionWrite
+    }
+
     public var serveOperation: ServeOperation? {
         switch self {
         case .transcription(let source): .liveTranscription(source)

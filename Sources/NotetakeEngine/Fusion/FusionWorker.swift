@@ -10,10 +10,10 @@ import NotetakeCore
 /// `submit`の`request.context`は上書きする。諦めた要求の文も、その時系列の位置に入る。
 /// modelが`timeout`の間に返さなければ`.kept(.failed("timeout"))`にして次へ進む。
 /// `finish()`の後（`finish()`の実行中を含む）の`submit`は無視する。
-public actor FusionWorker {
+actor FusionWorker {
     private static let contextLimit = 5
 
-    public nonisolated let outcomes: AsyncStream<(id: UUID, outcome: FusionOutcome)>
+    nonisolated let outcomes: AsyncStream<(id: UUID, outcome: FusionOutcome)>
     private let continuation: AsyncStream<(id: UUID, outcome: FusionOutcome)>.Continuation
     private let model: FusionModel?
     private var policy: FusionQueuePolicy
@@ -26,13 +26,9 @@ public actor FusionWorker {
 
     /// - Parameter model: nilなら（Apple Intelligenceが無効）全ての要求を`.kept(.unavailable)`にする
     /// - Parameter timeout: 1件ごとのmodelの待ち。応答しないmodelで`finish()`が戻らなくならないようにする
-    public init(model: FusionModel?, capacity: Int = 3, timeout: Duration = .seconds(10)) {
-        self.init(model: model, capacity: capacity, timeout: timeout, gate: nil)
-    }
-
     /// - Parameter gate: 他の経路（収録後の二段目）とmodelの呼び出しを直列にする。nilなら譲り合わない。
-    ///   使うのは`FusionService`だけで、外からは`FusionService`を通す
-    init(model: FusionModel?, capacity: Int = 3, timeout: Duration = .seconds(10), gate: FusionGate?) {
+    ///   使うのは`FusionService`だけで、外からは`FusionService`を通す（このactorはmoduleの外へ出さない）
+    init(model: FusionModel?, capacity: Int = 3, timeout: Duration = .seconds(10), gate: FusionGate? = nil) {
         self.model = model
         self.timeout = timeout
         self.gate = gate
@@ -40,7 +36,7 @@ public actor FusionWorker {
         (outcomes, continuation) = AsyncStream.makeStream()
     }
 
-    public func submit(id: UUID, request: FusionRequest, priority: FusionQueuePolicy.Priority) async {
+    func submit(id: UUID, request: FusionRequest, priority: FusionQueuePolicy.Priority) async {
         guard !closed else { return }
         guard model != nil else {
             emit(id, request: request, .kept(reason: .unavailable))
@@ -68,14 +64,14 @@ public actor FusionWorker {
 
     /// まだmodelへ渡していない要求を待ち行列から取り下げる。結果は出さない。
     /// modelへ渡った1件は止めない（応答しないことがある呼び出しを、こちらからは止められないため）
-    public func withdraw(_ ids: some Sequence<UUID>) async {
+    func withdraw(_ ids: some Sequence<UUID>) async {
         let withdrawn = policy.withdraw(Set(ids))
         for id in withdrawn { requests[id] = nil }
         if !withdrawn.isEmpty { await gate?.liveDemandSettled(withdrawn.count) }
     }
 
     /// 待ち行列が空になるまで処理して`outcomes`を閉じる
-    public func finish() async {
+    func finish() async {
         closed = true
         await drainTask?.value
         continuation.finish()

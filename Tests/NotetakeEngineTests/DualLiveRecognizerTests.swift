@@ -13,6 +13,7 @@ actor ScriptedRecognizer: LiveRecognizer {
     private(set) var finished = false
     var finishError: Error?
     var startError: Error?
+    var finishDelay: Duration?
 
     init(format: AVAudioFormat = ScriptedRecognizer.format) {
         inputFormat = format
@@ -38,6 +39,7 @@ actor ScriptedRecognizer: LiveRecognizer {
     }
 
     func finish() async throws {
+        if let finishDelay { try await Task.sleep(for: finishDelay) }
         finished = true
         continuation?.finish()
         if let finishError { throw finishError }
@@ -50,6 +52,7 @@ actor ScriptedRecognizer: LiveRecognizer {
 
     func setFinishError(_ error: Error) { finishError = error }
     func setStartError(_ error: Error) { startError = error }
+    func setFinishDelay(_ delay: Duration) { finishDelay = delay }
 
     /// finish / cancelの前に結果のstreamだけが終わる（認識が途中で死ぬ）
     func endStream() { continuation?.finish() }

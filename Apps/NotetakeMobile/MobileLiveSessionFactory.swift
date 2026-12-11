@@ -7,7 +7,7 @@ import NotetakeEngine
 /// Watch収録は別の`LiveRecordingSession`をここから同時に作って動かす（`WatchRecordingIngest`が呼ぶ）。
 /// 収録後の二段目（L3）と整形も同じ`fusion`を通るので、modelはappで1つになり、modelの呼び出しは譲り合う
 @available(iOS 26, *)
-final class MobileLivePipeline: Sendable {
+final class MobileLiveSessionFactory: Sendable {
     /// 2系統の認識の資材を用意できなかった時などに、収録を始める前に利用者へ伝える文
     struct Preparation: Sendable {
         var mode: DualLiveRecognizer.Mode

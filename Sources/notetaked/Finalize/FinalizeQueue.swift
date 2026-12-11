@@ -32,8 +32,9 @@ actor FinalizeQueue {
         var sleep: @Sendable (TimeInterval) async throws -> Void
         var emit: @Sendable (Event) async -> Void
         /// 端末で1つの合成の入口。serveが1つ作り、ライブの合成と二段目がmodelとgateを共有する。
+        /// 呼び出し側が必ず渡す（既定で作ると、別のgateと待ち行列ができてしまう）。
         /// modelが無ければ（Apple Intelligenceが無効）modelを呼ばず、全行を`.kept(.unavailable)`にする
-        var fusion = FusionService(model: { nil })
+        var fusion: FusionService
         /// 合成へ渡す用語集。収録のownerの名前は、ここへ足して渡す
         var glossary: @Sendable () -> Glossary = { Glossary() }
         /// 合成1件の待ち
@@ -172,14 +173,10 @@ actor FinalizeQueue {
             let records = try await dependencies.archive.readRecords(prefix: job.prefix, in: outputDirectory)
             let resultURL = CaptureSessionPaths.finalizeResultURL(sessionDirectory: sessionDirectory)
 
-            let run: Int
-            if job.kind == .importOnly {
-                guard let result = try JSONFile.read(FinalizeResult.self, from: resultURL) else {
-                    throw StandaloneFinalizerError.resultMismatch(expected: 0, actual: nil)
-                }
-                run = result.run
-            } else {
-                run = (FinalizedRuns.latestRun(in: records, device: info.device) ?? 0) + 1
+            let run = try FirstStageCommit.run(
+                importOnly: job.kind == .importOnly, prefix: job.prefix, records: records, device: info.device,
+                resultURL: resultURL)
+            if job.kind != .importOnly {
                 let prefix = job.prefix
                 // 行はAsyncStreamで1本の消費Taskへ順に渡し、runChildが戻る前に全行をnoteLineへ流し切る
                 let (lines, continuation) = AsyncStream<String>.makeStream()
