@@ -15,6 +15,8 @@ final class MobileLivePipeline: Sendable {
     }
 
     let fusion = FusionService(model: { FoundationModelFuser.makeIfAvailable() })
+    /// iPhone appの認識の言語（mic収録・Watch収録のライブ処理で共通）
+    static let locale = Locale(identifier: "ja-JP")
 
     /// 認識の資材を用意し、系統の数を決める。Sの資材が用意できなければ投げる。
     /// Dの資材が用意できなければ`.single`で始める。合成のmodelが使えなければ、合成なし（L1のまま）で動く

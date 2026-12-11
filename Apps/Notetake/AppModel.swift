@@ -8,28 +8,24 @@ import ServiceManagement
 @MainActor
 @Observable
 final class AppModel {
-    private enum DefaultsKey {
-        static let outputDirectory = "outputDirectory"
-        static let ownerName = "ownerName"
-        static let rotationIntervalHours = "rotationIntervalHours"
-        static let preferredInputDeviceUID = "preferredInputDeviceUID"
-    }
-
-    private static let wakeGrace: TimeInterval = 30
+    private let settingsStore = AppSettingsStore()
+    /// serveの起動・再起動・見張り。状態（`daemonRunning`など）は読み取り専用で転送する
+    private let serve = ServeSupervisor()
+    private let rotation = RotationScheduler()
 
     var outputDirectory: URL? {
-        didSet { persistOutputDirectory() }
+        didSet { settingsStore.save(outputDirectory: outputDirectory) }
     }
 
     var ownerName: String {
-        didSet { UserDefaults.standard.set(ownerName, forKey: DefaultsKey.ownerName) }
+        didSet { settingsStore.save(ownerName: ownerName) }
     }
 
     /// 固定したい入力デバイスのUID。nil=内蔵マイク。daemonの起動引数（`--input-device`）には
     /// 常に乗る（nilなら内蔵マイクのUID）。固定先の切断（`.inputReset`）でもnilへ戻る
     var preferredInputDeviceUID: String? {
         didSet {
-            persistPreferredInputDeviceUID()
+            settingsStore.save(preferredInputDeviceUID: preferredInputDeviceUID)
             updateMicMonitor()
         }
     }
@@ -47,19 +43,18 @@ final class AppModel {
 
     var rotationIntervalHours: Double {
         didSet {
-            UserDefaults.standard.set(rotationIntervalHours, forKey: DefaultsKey.rotationIntervalHours)
+            settingsStore.save(rotationIntervalHours: rotationIntervalHours)
             scheduleRotation()
         }
     }
 
-    var daemonRunning = false
+    var daemonRunning: Bool { serve.daemonRunning }
     var isRecording = false
     var prefix: String?
-    /// 今`utterances`が表している収録のprefix。停止の後も、次の収録が始まるまで残す
-    /// （停止の後に届く直前の収録の再送を、表示へ反映するため）
-    private var displayedPrefix: String?
-    var utterances: [Utterance] = []
-    var volatile: [Source: String] = [:]
+    /// ライブ表示の状態。閉じた収録の遅れた再送は、表示中の収録のprefixと照らして混ぜない（iPhoneと同じ`LiveDisplay`）
+    private var display = LiveDisplay()
+    var utterances: [Utterance] { display.utterances }
+    var volatile: [Source: String] { display.volatile }
     var sources: [Source] = []
     /// 収録中のsourceごとの取り込みの状態（daemonの`status.capture`）。停止中は空
     var captureStatuses: [CaptureStatus] = []
@@ -90,37 +85,8 @@ final class AppModel {
     /// `capture-actual.json`の`updated`（epoch ms）。ライブwindowが開いている間、1秒ごとに更新する
     private(set) var captureActualUpdatedMS: Int64?
 
-    private var client: DaemonClient?
-    /// `client`が起動した時刻。heartbeat監視の起動直後猶予期間の起点（起動〜資産読込〜resumeの
-    /// 正常な待ち時間をハング誤検知しないため）。
-    private var daemonStartedAt: Date?
-    private let captureSupervisor: CaptureDaemonSupervisor?
-    private var heartbeatMonitorTask: Task<Void, Never>?
-    /// Macがスリープから戻った時刻。戻った直後は、serveとcapture-daemonが心拍を書き直す前で古く見えるため、
-    /// `wakeGrace`の間はハングの判定をしない
-    private var lastWakeAt: Date?
-    private var wakeObserver: (any NSObjectProtocol)?
     /// 現在の収録（`prefix`）が開始した時刻。自動区切りの期限計算の起点。
     private var recordingStartedAt: Date?
-    /// 自動区切りを待機している`Task`。設定変更・収録状態の変化のたびに取り消して張り直す。
-    private var rotationTask: Task<Void, Never>?
-    private var launchedArguments: [String]?
-    /// serveが続けて短命に終わった回数。`ServeRestartPolicy`が再起動の待ち時間の伸ばし方を決める
-    private var consecutiveServeFailures = 0
-    /// 予約中の再起動。あるあいだは重複して予約しない
-    private var restartScheduledTask: Task<Void, Never>?
-    /// 再起動の予約が実行されるまでの残り秒数（予約が無ければnil）
-    private(set) var restartScheduledInSeconds: Int?
-    /// 直近のserveの終了理由（"code 1" / "signal 9"）
-    private(set) var lastServeExit: String?
-    /// 録音中である、または再起動処理が進行中であるために延期している再起動要求がある状態。
-    private var restartPending = false
-    /// 旧daemonの`terminate()`待ち〜新daemon起動までの間、再起動処理が同時に2つ走らないようにする排他フラグ。
-    private var restartInFlight = false
-    /// アプリ終了処理中は新規daemonを起動しない。
-    private var isShuttingDown = false
-    /// 進行中の`performRestart()`のTask。`shutdownDaemon()`が旧daemonの終了完了を待つために保持する。
-    private var restartTask: Task<Void, Never>?
     /// `.start`を送ってから、daemonが`recording == true`と伝えるまでの間。この間にstatusが届いても
     /// モニターを開き直さない（capture-daemonとマイクを取り合わないため）
     private var isStartPending = false
@@ -140,100 +106,14 @@ final class AppModel {
     private var retryingCheckTask: Task<Void, Never>?
 
     init() {
-        let defaults = UserDefaults.standard
-        if let path = defaults.string(forKey: DefaultsKey.outputDirectory), !path.isEmpty {
-            outputDirectory = URL(fileURLWithPath: path)
-        } else {
-            outputDirectory = nil
-        }
-        ownerName = defaults.string(forKey: DefaultsKey.ownerName) ?? "私"
-        let storedUID = defaults.string(forKey: DefaultsKey.preferredInputDeviceUID).flatMap { $0.isEmpty ? nil : $0 }
-        // iPhone連携のマイク（Continuity）を保存していた場合はnil（内蔵マイク）へ戻す。
-        // didSetはinit中は発火しないため、変わった時は保存も自分で更新する
-        let sanitizedUID = InputDeviceResolution.sanitizedPreferredUID(storedUID, candidates: InputDeviceProbe.candidates())
-        preferredInputDeviceUID = sanitizedUID
-        if sanitizedUID != storedUID {
-            if let sanitizedUID {
-                defaults.set(sanitizedUID, forKey: DefaultsKey.preferredInputDeviceUID)
-            } else {
-                defaults.removeObject(forKey: DefaultsKey.preferredInputDeviceUID)
-            }
-        }
-        // didSetはinit中は発火しないため、ここでは正規化のみ行い、scheduleRotation()は呼ばない
-        // （収録中でない起動直後は呼んでも何もしない）。
-        if defaults.object(forKey: DefaultsKey.rotationIntervalHours) == nil {
-            rotationIntervalHours = RotationSchedule.defaultIntervalHours
-        } else {
-            rotationIntervalHours = RotationSchedule.normalizedIntervalHours(
-                defaults.double(forKey: DefaultsKey.rotationIntervalHours)
-            )
-        }
-        if let executableURL = Bundle.main.executableURL?
-            .deletingLastPathComponent()
-            .appendingPathComponent("notetaked")
-        {
-            captureSupervisor = CaptureDaemonSupervisor(executableURL: executableURL)
-        } else {
-            captureSupervisor = nil
-        }
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.lastWakeAt = Date()
-            }
-        }
-        heartbeatMonitorTask = Task { @MainActor [weak self] in
-            while let self, !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                guard !self.isShuttingDown else { continue }
-                self.checkLoginItem(register: false)
-                if let lastWakeAt = self.lastWakeAt, Date().timeIntervalSince(lastWakeAt) < Self.wakeGrace {
-                    continue
-                }
-                // 再起動の予約が途切れてserveが戻らないままになるのを防ぐ最後の網
-                if !self.daemonRunning, !self.restartInFlight, self.restartScheduledTask == nil,
-                   self.outputDirectory != nil {
-                    self.scheduleRestart()
-                }
-                if let captureSupervisor = self.captureSupervisor, !captureSupervisor.isHealthy {
-                    await captureSupervisor.gracefulRestart()
-                }
-                if Heartbeat.currentStatus(of: CaptureStatePaths.processHeartbeatURL, threshold: 15) == .stale,
-                   self.daemonRunning,
-                   Date().timeIntervalSince(self.daemonStartedAt ?? .distantPast) >= 30 {
-                    self.errorBook.set(
-                        key: AppErrorKey.daemon, message: "serveが応答しないため、止めて起動し直します",
-                        nowMS: Self.currentMS())
-                    await self.client?.forceKill()
-                    // forceKill()で止めた後も、handleExit()のprocess.terminationHandler経由の
-                    // 到達を待たずここで確実にリセットする（ensureDaemon()の早期returnガードが
-                    // daemonRunning==trueのままだと再起動をブロックし続けるため）。
-                    self.client = nil
-                    self.daemonRunning = false
-                    self.recordServeFailure()
-                    self.scheduleRestart()
-                }
-            }
-        }
-    }
-
-    private func persistOutputDirectory() {
-        let defaults = UserDefaults.standard
-        if let outputDirectory {
-            defaults.set(outputDirectory.path, forKey: DefaultsKey.outputDirectory)
-        } else {
-            defaults.removeObject(forKey: DefaultsKey.outputDirectory)
-        }
-    }
-
-    private func persistPreferredInputDeviceUID() {
-        let defaults = UserDefaults.standard
-        if let preferredInputDeviceUID {
-            defaults.set(preferredInputDeviceUID, forKey: DefaultsKey.preferredInputDeviceUID)
-        } else {
-            defaults.removeObject(forKey: DefaultsKey.preferredInputDeviceUID)
-        }
+        let stored = settingsStore.load()
+        // didSetはinit中は発火しないため、保存し直しは`load()`が済ませ、ここでは代入だけにする。
+        // scheduleRotation()も呼ばない（収録中でない起動直後は呼んでも何もしない）
+        outputDirectory = stored.outputDirectory
+        ownerName = stored.ownerName
+        preferredInputDeviceUID = stored.preferredInputDeviceUID
+        rotationIntervalHours = stored.rotationIntervalHours
+        serve.delegate = self
     }
 
     // MARK: - 用語集
@@ -267,8 +147,10 @@ final class AppModel {
 
     // MARK: - Daemon lifecycle
 
-    private func desiredArguments(outputDirectory: URL) -> [String] {
-        [
+    /// serveへ渡す引数。保存先が未設定ならnil
+    private func desiredArguments() -> [String]? {
+        guard let outputDirectory else { return nil }
+        return [
             "serve",
             "--output", outputDirectory.path,
             "--owner", ownerName,
@@ -278,112 +160,8 @@ final class AppModel {
         ]
     }
 
-    /// 保存先が設定されていればdaemonを起動する。既に起動中で設定（引数）が変わっていなければ何もしない。
-    /// 引数が変わっていれば旧daemonを終了して新daemonを起動するが、次のいずれかの場合は延期し、
-    /// `restartPending`を立てて後で再度`ensureDaemon()`が呼ばれた時に適用する:
-    /// - 録音中（`handle(_:from:)`の`.status`で`recording == false`を受け取った時に自動適用）
-    /// - 既に再起動処理が進行中（`performRestart()`完了時に自動適用）
-    /// 再起動が実際に走る時点の設定を反映するため、引数は要求時ではなく起動直前（`launchLatest()`内）で
-    /// 都度計算し直す。
     func ensureDaemon() {
-        guard !isShuttingDown else { return }
-        captureSupervisor?.start()
-        guard let outputDirectory else { return }
-        if restartInFlight {
-            restartPending = true
-            return
-        }
-        let arguments = desiredArguments(outputDirectory: outputDirectory)
-        if daemonRunning, launchedArguments == arguments {
-            restartPending = false
-            return
-        }
-        if isRecording {
-            restartPending = true
-            return
-        }
-        restartPending = false
-        performRestart()
-    }
-
-    /// 旧daemon（あれば）を終了してから、その時点の最新設定で新daemonを起動する。
-    /// `restartInFlight`により、この処理が完了するまで新たな再起動は`ensureDaemon()`側で延期される。
-    private func performRestart() {
-        restartInFlight = true
-        let oldClient = client
-        client = nil
-        let wasRecording = isRecording
-        restartTask = Task { @MainActor [weak self] in
-            if let oldClient {
-                await oldClient.terminate(wasRecording: wasRecording)
-            }
-            guard let self else { return }
-            self.restartInFlight = false
-            self.restartTask = nil
-            guard !self.isShuttingDown else { return }
-            self.launchLatest()
-            if self.restartPending {
-                self.restartPending = false
-                self.ensureDaemon()
-            }
-        }
-    }
-
-    private func launchLatest() {
-        guard let outputDirectory else { return }
-        let arguments = desiredArguments(outputDirectory: outputDirectory)
-        launchedArguments = arguments
-        startClient(arguments: arguments)
-    }
-
-    private func startClient(arguments: [String]) {
-        guard let executable = Bundle.main.executableURL?
-            .deletingLastPathComponent()
-            .appendingPathComponent("notetaked")
-        else {
-            errorBook.set(
-                key: AppErrorKey.daemon, message: "notetakedの実行ファイルが見つかりません", nowMS: Self.currentMS())
-            return
-        }
-        let newClient = DaemonClient(
-            executable: executable,
-            arguments: arguments,
-            onEvent: { [weak self] eventClient, event in self?.handle(event, from: eventClient) },
-            onExit: { [weak self] exitedClient, code, reason in self?.handleExit(exitedClient, code, reason) }
-        )
-        do {
-            try newClient.start()
-            client = newClient
-            daemonRunning = true
-            daemonStartedAt = Date()
-            AppErrorRules.serveStarted(&errorBook, nowMS: Self.currentMS())
-        } catch {
-            errorBook.set(
-                key: AppErrorKey.daemon, message: "daemonの起動に失敗しました: \(error.localizedDescription)",
-                nowMS: Self.currentMS())
-            daemonRunning = false
-            // 起動できなかった場合も待ち時間を伸ばす（生存秒は無いので数え上げるだけ）
-            consecutiveServeFailures += 1
-        }
-    }
-
-    /// 終了したclientが現在`self.client`が保持しているものと一致する場合のみ処理する。
-    /// 置き換え済み（`performRestart()`で`client = nil`にした後の旧client）や意図的に終了させた
-    /// （`shutdownDaemon()`で`client = nil`にした後の）clientのexitは、その時点で既に`self.client`と
-    /// 一致しなくなっているため自動的に無視され、誤った再起動カウントやクラッシュ扱いを防げる。
-    private func handleExit(_ exitedClient: DaemonClient, _ code: Int32, _ reason: Process.TerminationReason) {
-        guard exitedClient === client else { return }
-        client = nil
-        daemonRunning = false
-        let exitText = reason == .uncaughtSignal ? "signal \(code)" : "code \(code)"
-        lastServeExit = exitText
-        recordServeFailure()
-        resetRecordingUIState()
-        if code != 0 || reason == .uncaughtSignal {
-            errorBook.set(
-                key: AppErrorKey.daemon, message: "daemonが予期せず終了しました (\(exitText))", nowMS: Self.currentMS())
-        }
-        scheduleRestart()
+        serve.ensureDaemon()
     }
 
     /// serveが居なくなった時に、serveが持っていた録音状態のUI側の写しをリセットする。
@@ -400,115 +178,22 @@ final class AppModel {
         clearRotation()
     }
 
-    /// 手動の起動 / 再起動。応答しないserveや孤児を`SIGKILL`し、予約中の再起動を取り消して即起動する。
-    /// quitは送らない（望む状態が残り、起動し直したserveが同じ収録を引き継ぐ）。復旧用の操作のため確認は出さない
+    /// 手動の起動 / 再起動。復旧用の操作のため確認は出さない
     func restartServe() {
-        guard !isShuttingDown else { return }
-        restartScheduledTask?.cancel()
-        restartScheduledTask = nil
-        restartScheduledInSeconds = nil
-        consecutiveServeFailures = 0
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.restartTask?.value
-            guard !self.isShuttingDown else { return }
-            if let oldClient = self.client {
-                self.client = nil
-                self.daemonRunning = false
-                await oldClient.forceKill()
-            }
-            self.killOrphanServes()
-            self.resetRecordingUIState()
-            self.ensureDaemon()
-        }
-    }
-
-    /// このappのbundle内`notetaked serve`のうち、自分のclientでないもの（前のapp instanceが残した孤児やゾンビ）を`SIGKILL`する。
-    /// pgrepが該当なし（終了コード1）を返すのは正常
-    private func killOrphanServes() {
-        guard let executable = Bundle.main.executableURL?
-            .deletingLastPathComponent()
-            .appendingPathComponent("notetaked")
-        else { return }
-        let pgrep = Process()
-        pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        pgrep.arguments = ["-f", "\(executable.path) serve"]
-        let pipe = Pipe()
-        pgrep.standardOutput = pipe
-        pgrep.standardError = FileHandle.nullDevice
-        do {
-            try pgrep.run()
-        } catch {
-            ServeLog.write("孤児serveの検索に失敗 (\(error.localizedDescription))")
-            return
-        }
-        let output = pipe.fileHandleForReading.readDataToEndOfFile()
-        pgrep.waitUntilExit()
-        let ownPid = client?.processIdentifier
-        let pids = (String(data: output, encoding: .utf8) ?? "")
-            .split(separator: "\n")
-            .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
-            .filter { $0 != ownPid && $0 != getpid() }
-        for pid in pids {
-            ServeLog.write("孤児serveをSIGKILL (pid \(pid))")
-            kill(pid, SIGKILL)
-        }
-    }
-
-    /// serveの生存秒から連続失敗回数を更新する。長く動いていたなら起動できていたとみなして数え直す
-    private func recordServeFailure() {
-        let ranForSeconds = Int(Date().timeIntervalSince(daemonStartedAt ?? Date()))
-        consecutiveServeFailures = ServeRestartPolicy.consecutiveFailures(
-            previous: consecutiveServeFailures, ranForSeconds: ranForSeconds)
+        serve.restart()
     }
 
     /// serveが動いていない時のUI向け表示。動いていればnil
     var serveIndicator: IndicatorMessage? {
         IndicatorJudge.serveMessage(
-            running: daemonRunning, restartInSeconds: restartScheduledInSeconds, lastExit: lastServeExit)
+            running: serve.daemonRunning, restartInSeconds: serve.restartScheduledInSeconds,
+            lastExit: serve.lastServeExit)
     }
 
-    /// 回数で諦めず、連続失敗が続くほど待ち時間を伸ばして再起動を予約し続ける。
-    /// serveが戻らないままだと収録が止まったままになるため。予約中は重複して予約しない
-    private func scheduleRestart() {
-        guard restartScheduledTask == nil else { return }
-        let delay = ServeRestartPolicy.delaySeconds(afterFailures: consecutiveServeFailures)
-        restartScheduledInSeconds = delay
-        restartScheduledTask = Task { @MainActor [weak self] in
-            var remaining = delay
-            while remaining > 0 {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard let self, !Task.isCancelled else { return }
-                remaining -= 1
-                self.restartScheduledInSeconds = remaining
-            }
-            guard let self, !Task.isCancelled else { return }
-            self.restartScheduledTask = nil
-            self.restartScheduledInSeconds = nil
-            self.ensureDaemon()
-        }
-    }
-
-    /// アプリ終了時にdaemonを止める（再起動はしない）。MainActorをブロックせず、quit送信〜終了待ちを待機できる。
-    /// `isShuttingDown`を立てることで、進行中の`performRestart()`が完了しても新daemonを起動しないようにする。
-    /// 再起動が進行中（`client == nil`だが旧daemonの`terminate()`をまだ待っている状態）の場合に備えて、
-    /// まず`restartTask`の完了を待ってから、その時点で残っている`client`（あれば）を終了させる。
-    /// こうしないと、旧daemonがまだforce-terminateされる前にアプリが終了し、孤児daemonが残る。
+    /// アプリ終了時にdaemonを止める（再起動はしない）
     func shutdownDaemon() async {
         clearRotation()
-        isShuttingDown = true
-        heartbeatMonitorTask?.cancel()
-        restartScheduledTask?.cancel()
-        restartScheduledTask = nil
-        restartScheduledInSeconds = nil
-        await captureSupervisor?.stop()
-        await restartTask?.value
-        restartInFlight = false
-        restartPending = false
-        guard let client else { return }
-        self.client = nil
-        await client.terminate(wasRecording: isRecording)
-        daemonRunning = false
+        await serve.shutdown()
     }
 
     // MARK: - Errors
@@ -677,11 +362,10 @@ final class AppModel {
         // capture-daemonがマイクを開く前に、モニターのAUHALを閉じ終えておく
         isStartPending = true
         micLevelMonitor.stop()
-        guard let client else {
+        guard serve.send(.start) else {
             clearStartPending()
             return
         }
-        client.send(.start)
         // 収録中と伝わらないまま残らないための安全網
         startPendingTimeoutTask?.cancel()
         startPendingTimeoutTask = Task { @MainActor [weak self] in
@@ -692,7 +376,7 @@ final class AppModel {
     }
 
     func stopRecording() {
-        client?.send(.stop)
+        serve.send(.stop)
     }
 
     private func clearStartPending() {
@@ -722,19 +406,19 @@ final class AppModel {
     }
 
     func rotateRecording() {
-        client?.send(.rotate)
+        serve.send(.rotate)
     }
 
     func renameSpeaker(prefix: String, id: String, name: String) {
-        client?.send(.renameSpeaker(prefix: prefix, id: id, name: name))
+        serve.send(.renameSpeaker(prefix: prefix, id: id, name: name))
     }
 
     func mergeSpeakers(prefix: String, from: String, into: String) {
-        client?.send(.mergeSpeakers(prefix: prefix, from: from, into: into))
+        serve.send(.mergeSpeakers(prefix: prefix, from: from, into: into))
     }
 
     func refinalize(prefix: String, speakers: Int?) {
-        client?.send(.refinalize(prefix: prefix, speakers: speakers))
+        serve.send(.refinalize(prefix: prefix, speakers: speakers))
     }
 
     func copyAllToPasteboard() {
@@ -755,49 +439,28 @@ final class AppModel {
         guard recordingControls.canPolish else { return }
         guard let prefix = lastFinishedPrefix else { return }
         guard let outputDirectory else { return }
-        guard let executable = Bundle.main.executableURL?
-            .deletingLastPathComponent()
-            .appendingPathComponent("notetaked")
-        else {
+        guard let executable = Bundle.main.notetakedExecutableURL else {
             errorBook.set(
                 key: AppErrorKey.polish, message: "notetakedの実行ファイルが見つかりません", nowMS: Self.currentMS())
             return
         }
-        let inputPath = outputDirectory.appendingPathComponent("\(prefix).timed.jsonl").path
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = ["polish", inputPath]
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-        // terminationHandlerは@Sendable。Pipeではなく（Sendableな）FileHandleをcaptureする
-        let stdoutHandle = stdoutPipe.fileHandleForReading
-        let stderrHandle = stderrPipe.fileHandleForReading
-        process.terminationHandler = { [weak self] finishedProcess in
-            let status = finishedProcess.terminationStatus
-            _ = stdoutHandle.readDataToEndOfFile()
-            let stderrData = stderrHandle.readDataToEndOfFile()
-            Task { @MainActor in
+        do {
+            try PolishProcessRunner.start(
+                executable: executable,
+                timedPath: outputDirectory.appendingPathComponent("\(prefix).timed.jsonl").path
+            ) { [weak self] outcome in
                 guard let self else { return }
                 self.isPolishing = false
-                if status == 0 {
+                switch outcome {
+                case .succeeded:
                     self.lastLog = "整形完了: \(prefix).polished.md"
                     self.errorBook.resolve(key: AppErrorKey.polish)
-                } else {
-                    let stderrText = String(data: stderrData, encoding: .utf8) ?? ""
-                    let lastLine = stderrText
-                        .split(separator: "\n", omittingEmptySubsequences: true)
-                        .last
-                        .map(String.init) ?? ""
+                case .failed(let status, let stderrTail):
                     self.errorBook.set(
-                        key: AppErrorKey.polish, message: "整形に失敗しました (code \(status)): \(lastLine)",
+                        key: AppErrorKey.polish, message: "整形に失敗しました (code \(status)): \(stderrTail)",
                         nowMS: Self.currentMS())
                 }
             }
-        }
-        do {
-            try process.run()
             isPolishing = true
             lastLog = "整形中: \(prefix)"
         } catch {
@@ -809,92 +472,60 @@ final class AppModel {
 
     // MARK: - Auto rotation
 
-    /// 収録開始時刻（`recordingStartedAt`）と設定間隔（`rotationIntervalHours`）から次の区切り期限を計算し、
-    /// 期限まで待ってから`rotateRecording()`を呼ぶ`Task`を張り直す。
-    /// `ContinuousClock`で待つため、Macがスリープしている間も時間は経過し続け、
-    /// スリープ復帰時点で既に期限を過ぎていればその直後に区切られる（`Task.sleep`はほぼ即座に返る）。
-    /// 設定変更（`rotationIntervalHours`のdidSet）や収録状態の変化のたびに呼ばれ、
-    /// 同じ`recordingStartedAt`からの再計算になるため、間隔の変更は次の区切り予定に即座に反映される。
+    /// 収録開始時刻（`recordingStartedAt`）と設定間隔（`rotationIntervalHours`）から次の区切り期限を決め、
+    /// 期限に`rotateRecording()`を呼ぶ予約を張り直す（待ちは`RotationScheduler`）。
+    /// 設定変更（`rotationIntervalHours`のdidSet）や収録状態の変化のたびに呼ばれる
     private func scheduleRotation() {
-        rotationTask?.cancel()
-        rotationTask = nil
-        guard isRecording, let start = recordingStartedAt,
-              let due = RotationSchedule.nextRotation(recordingStartedAt: start, intervalHours: rotationIntervalHours)
-        else {
-            nextRotationAt = nil
-            return
-        }
-        nextRotationAt = due
-        rotationTask = Task { @MainActor [weak self] in
-            let delay = max(0, due.timeIntervalSinceNow)
-            try? await Task.sleep(until: .now + .seconds(delay), clock: .continuous)
-            guard !Task.isCancelled, let self, self.isRecording, self.nextRotationAt == due else { return }
+        nextRotationAt = rotation.schedule(
+            isRecording: isRecording, recordingStartedAt: recordingStartedAt, intervalHours: rotationIntervalHours
+        ) { [weak self] in
+            guard let self, self.isRecording else { return }
             self.rotateRecording()
         }
     }
 
     private func clearRotation() {
-        rotationTask?.cancel()
-        rotationTask = nil
+        rotation.cancel()
         recordingStartedAt = nil
         nextRotationAt = nil
     }
 
     // MARK: - Event handling
 
-    /// 置き換え済み・強制終了済みのserveが最後に出したeventは捨てる。受け取ると、そのserveの失敗で立てた
-    /// `daemon`のエラーを、生きている証拠として誤って消してしまう（`handleExit`と同じ識別）
-    private func handle(_ event: Event, from eventClient: DaemonClient) {
-        guard eventClient === client else { return }
+    private func handle(_ event: Event) {
         AppErrorRules.apply(event: event, to: &errorBook, tracker: &retryTracker, nowMS: Self.currentMS())
         switch event {
         case .status(let status):
-            let previousPrefix = prefix
-            let isNewRecording = status.recording && status.prefix != previousPrefix
-            if isNewRecording {
-                utterances = []
-                volatile = [:]
-                displayedPrefix = status.prefix
-            }
-            if !status.recording {
-                volatile = [:]
-            }
-            if let previousPrefix, !status.recording || isNewRecording {
-                // 停止（!recording）、または区切り（recordingのままprefixが変わった）のいずれかで
-                // 直前の収録が完了したとみなす。
-                lastFinishedPrefix = previousPrefix
+            let transition = display.apply(status: status, previousPrefix: prefix)
+            if let finished = transition.finishedPrefix {
+                lastFinishedPrefix = finished
             }
             isRecording = status.recording
             if status.recording {
                 clearStartPending()
             }
             updateMicMonitor()
-            updateLevelReader(status: status, isNewRecording: isNewRecording)
+            updateLevelReader(status: status, isNewRecording: transition.isNewRecording)
             prefix = status.prefix
             sources = status.sources
             inputName = status.inputName
             inputSpatial = status.inputSpatial
             captureStatuses = status.capture ?? []
-            if isNewRecording {
+            if transition.isNewRecording {
                 recordingStartedAt = Date()
                 scheduleRotation()
             }
             if !status.recording {
                 clearRotation()
             }
-            if !isRecording, restartPending {
-                ensureDaemon()
+            if !isRecording {
+                serve.applyPendingRestart()
             }
         case .utterance(let utterance):
             // 閉じた収録の遅れた再送は、表示にもL0（volatile）にも触れずに捨てる
-            guard LiveUtterances.accepts(utterance, displayedPrefix: displayedPrefix) else { break }
-            // 同じidの再送（L2で文が変わった）は、次の発話のL0（暫定）を出している最中に届くので、L0を消さない
-            if !utterances.contains(where: { $0.id == utterance.id }) {
-                volatile[utterance.source] = nil
-            }
-            LiveUtterances.upsert(utterance, into: &utterances)
+            display.apply(utterance)
         case .volatile(let source, let text):
-            volatile[source] = text
+            display.setVolatile(text, source: source)
         case .error(let message, _):
             ServeLog.write("error: \(message)")
         case .resolved:
@@ -909,5 +540,29 @@ final class AppModel {
         case .finalized:
             speakersRevision += 1
         }
+    }
+}
+
+extension AppModel: ServeSupervisorDelegate {
+    var serveArguments: [String]? { desiredArguments() }
+
+    func serveDidStart() {
+        AppErrorRules.serveStarted(&errorBook, nowMS: Self.currentMS())
+    }
+
+    func serveDidStop() {
+        resetRecordingUIState()
+    }
+
+    func serveReportsError(_ message: String) {
+        errorBook.set(key: AppErrorKey.daemon, message: message, nowMS: Self.currentMS())
+    }
+
+    func serveEmitted(_ event: Event) {
+        handle(event)
+    }
+
+    func serveWantsLoginItemCheck() {
+        checkLoginItem(register: false)
     }
 }

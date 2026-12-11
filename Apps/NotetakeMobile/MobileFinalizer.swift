@@ -1,13 +1,11 @@
-import BackgroundTasks
 import Foundation
 import NotetakeCore
 import NotetakeEngine
-import UIKit
 
 /// iPhone appの収録後の確定（L3の二段）の順番待ちと、画面へ出す状態。
 /// 一段目（話者付きの`final.md`）→ 二段目（端末上のLLMで合成して`final.md`を書き直す）を1件ずつ、収録の順に行う。
 /// 実際の処理と回復の判断は`StandaloneFinalizer`（Engine）が持ち、ここは順番待ち・進み具合の表示・
-/// 前面を離れた時の継続（`BGContinuedProcessingTask`）・整形（polish）だけを持つ
+/// 前面を離れた時の継続（`BGContinuedProcessingTask`、`ContinuedProcessingBridge`）・整形（`MobilePolisher`）への入口だけを持つ
 @MainActor
 @Observable
 final class MobileFinalizer {
@@ -17,15 +15,12 @@ final class MobileFinalizer {
     private(set) var progress: [String: Double] = [:]
     /// 収録ごとの、確定の後に残る知らせ（二段目の失敗・中断など。本文を含めない）
     private(set) var messages: [String: String] = [:]
-    /// 収録ごとの整形の状態
-    private(set) var polishing: [String: String] = [:]
-    private(set) var polishErrors: [String: String] = [:]
+    /// 収録の整形（`polished.md`）。画面が進み具合と失敗を読む
+    let polisher: MobilePolisher
     /// 確定・整形・話者の名前付けで収録の読み物が変わるたびに増える。画面が読み直す合図
     private(set) var revision = 0
 
     private let engine: StandaloneFinalizer
-    private let fusion: FusionService
-    private let documents: URL
     /// 確定し直しの依頼の印を書いている間（順番待ちへ入る前）の収録
     private var requesting: Set<String> = []
     /// 順番待ちの規則（重複排除・手動の優先・中断の先頭戻し・見送り）はMacと同じCoreの`FinalizeJobQueue`
@@ -41,8 +36,7 @@ final class MobileFinalizer {
     ///     開いている収録は、仕事を始める時点で見送る
     init(fusion: FusionService, isRecordingOpen: @escaping @Sendable (String) async -> Bool) {
         let documents = MobileRecordingStore.documentsDirectory()
-        self.documents = documents
-        self.fusion = fusion
+        polisher = MobilePolisher(fusion: fusion, documents: documents)
         self.isRecordingOpen = isRecordingOpen
         engine = StandaloneFinalizer(
             configuration: .init(
@@ -59,7 +53,7 @@ final class MobileFinalizer {
                     ) { Diag.log("glossary: \($0)") }
                 },
                 isRecordingOpen: isRecordingOpen))
-        continued.owner = self
+        continued.onExpired = { [weak self] in self?.continuedProcessingExpired() }
     }
 
     // MARK: - 状態
@@ -281,7 +275,7 @@ final class MobileFinalizer {
 
     /// 継続が打ち切られた（時間切れ・資源不足）。進めている仕事を取り消して、前面に戻るまで新しい仕事を始めない。
     /// 取り消した仕事は順番待ちの先頭へ戻り、一段目なら最初から、一段目が済んでいれば二段目だけを`candidates.jsonl`の続きから行う
-    fileprivate func continuedProcessingExpired() {
+    private func continuedProcessingExpired() {
         queue.suspend()
         worker?.cancel()
     }
@@ -304,148 +298,9 @@ final class MobileFinalizer {
 
     // MARK: - 整形
 
-    func isPolishing(_ prefix: String) -> Bool { polishing[prefix] != nil }
-
-    /// `<prefix>.polished.md`を作る（端末上のFoundation Models）。確定が順番待ちか実行中の収録では行わない
+    /// `<prefix>.polished.md`を作る。確定が順番待ちか実行中の収録では行わない
     func polish(prefix: String) {
-        guard polishing[prefix] == nil, !isBusy(prefix) else { return }
-        polishing[prefix] = "準備中"
-        polishErrors[prefix] = nil
-        let documents = documents
-        let fusion = fusion
-        Task { @MainActor [self] in
-            do {
-                try await Polisher.polishFile(
-                    timedURL: SessionFiles.timedURL(prefix: prefix, directory: documents),
-                    outputURL: Polisher.polishedURL(prefix: prefix, directory: documents),
-                    // 二段目と同じ規則でライブの合成を優先し、modelを同時に呼ばない
-                    fusion: fusion,
-                    progress: { done, total in
-                        Task { @MainActor in
-                            if self.polishing[prefix] != nil { self.polishing[prefix] = "\(done)/\(total)" }
-                        }
-                    },
-                    log: { Diag.log("\(prefix): \($0)") })
-            } catch {
-                Diag.log("polish: \(prefix): \(error)")
-                polishErrors[prefix] = "整形に失敗しました: \(error)"
-            }
-            polishing[prefix] = nil
-            revision += 1
-        }
+        guard !isBusy(prefix) else { return }
+        polisher.polish(prefix: prefix) { [self] in revision += 1 }
     }
 }
-
-/// `BGContinuedProcessingTask`（iOS 26）。前面で始めた確定が、前面を離れても続くようにし、進み具合をtaskの進み具合へ出す。
-/// 継続を得られなくても（拒否・ simulator・設定で無効）確定は前面で続く。
-///
-/// 識別子: SDKのヘッダは「識別子の接頭辞にbundle IDを含め、末尾を`.*`にする」と書くため、
-/// bundle ID（`io.github.bash0c7.notetake.ios`）に続けた`...ios.finalize.*`を許可・登録して提出する。
-/// ワイルドカードの登録が受け付けられなければ、固定の`...ios.finalize`で提出する
-/// （どちらがこの環境で通るかは実機でしか分からないため、両方を許可・登録している）
-@MainActor
-final class ContinuedProcessingBridge {
-    static let wildcardIdentifier = "io.github.bash0c7.notetake.ios.finalize.*"
-    static let fixedIdentifier = "io.github.bash0c7.notetake.ios.finalize"
-
-    /// 登録は一度だけ（同じ識別子を2度登録するとappが落とされる）。登録した識別子はprocessで共通
-    private static var registered: Registration?
-
-    private enum Registration {
-        case wildcard
-        case fixed
-        case rejected
-    }
-
-    weak var owner: MobileFinalizer?
-    private var task: BGContinuedProcessingTask?
-    private var requested = false
-
-    func begin(summary: String) {
-        guard UIApplication.shared.applicationState == .active, !requested else { return }
-        guard let registration = Self.register(for: self) else { return }
-        requested = true
-        let identifier =
-            registration == .wildcard
-            ? Self.fixedIdentifier + "." + UUID().uuidString.prefix(8) : Self.fixedIdentifier
-        let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: summary, subtitle: "準備中")
-        request.strategy = .queue
-        do {
-            try BGTaskScheduler.shared.submit(request)
-        } catch {
-            requested = false
-            Diag.log("finalize: 継続の要求を出せません（前面でだけ続けます）: \(error)")
-        }
-    }
-
-    func update(fraction: Double, subtitle: String) {
-        guard let task else { return }
-        task.progress.totalUnitCount = 1_000
-        task.progress.completedUnitCount = Int64((min(1, max(0, fraction)) * 1_000).rounded())
-        task.updateTitle("文字起こしの確定", subtitle: subtitle)
-    }
-
-    func end(success: Bool) {
-        requested = false
-        guard let task else { return }
-        self.task = nil
-        task.setTaskCompleted(success: success)
-    }
-
-    fileprivate func attach(_ newTask: BGContinuedProcessingTask) {
-        guard requested else {
-            newTask.setTaskCompleted(success: true)
-            return
-        }
-        task = newTask
-        newTask.progress.totalUnitCount = 1_000
-        let box = WeakBridge(self)
-        newTask.expirationHandler = {
-            Task { @MainActor in box.value?.expired() }
-        }
-    }
-
-    private func expired() {
-        let expiredTask = task
-        task = nil
-        requested = false
-        owner?.continuedProcessingExpired()
-        expiredTask?.setTaskCompleted(success: false)
-    }
-
-    private static func register(for bridge: ContinuedProcessingBridge) -> Registration? {
-        if let registered {
-            return registered == .rejected ? nil : registered
-        }
-        let box = WeakBridge(bridge)
-        let handler: @Sendable (BGTask) -> Void = { task in
-            let wrapped = UncheckedTaskBox(task)
-            Task { @MainActor in
-                guard let continued = wrapped.task as? BGContinuedProcessingTask, let bridge = box.value else {
-                    wrapped.task.setTaskCompleted(success: false)
-                    return
-                }
-                bridge.attach(continued)
-            }
-        }
-        // 許可した識別子には全て登録する（登録の無い許可済みの識別子を残さない）。提出にはワイルドカードを優先する
-        let wildcard = BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: wildcardIdentifier, using: nil, launchHandler: handler)
-        let fixed = BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: fixedIdentifier, using: nil, launchHandler: handler)
-        registered = wildcard ? .wildcard : (fixed ? .fixed : .rejected)
-        if registered == .rejected { Diag.log("finalize: 継続の登録が受け付けられません（前面でだけ続けます）") }
-        return registered == .rejected ? nil : registered
-    }
-}
-
-private final class WeakBridge: @unchecked Sendable {
-    weak var value: ContinuedProcessingBridge?
-    init(_ value: ContinuedProcessingBridge) { self.value = value }
-}
-
-private final class UncheckedTaskBox: @unchecked Sendable {
-    let task: BGTask
-    init(_ task: BGTask) { self.task = task }
-}
-

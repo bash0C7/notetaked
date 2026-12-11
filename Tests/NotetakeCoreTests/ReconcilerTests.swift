@@ -399,13 +399,13 @@ private func prefixedUtterance(_ prefix: String?, id: UUID = UUID(), text: Strin
     display.begin(prefix: "p1")
     display.apply(prefixedUtterance("p1", id: old, text: "L1"))
     display.begin(prefix: "p2")
-    display.setVolatile("暫定", prefix: "p2")
+    display.setVolatile("暫定", source: .mic, prefix: "p2")
 
     #expect(display.apply(prefixedUtterance("p1", id: old, text: "L2")) == .rejected)
-    display.setVolatile("古い暫定", prefix: "p1")
+    display.setVolatile("古い暫定", source: .mic, prefix: "p1")
 
     #expect(display.utterances.isEmpty)
-    #expect(display.volatileText == "暫定")
+    #expect(display.volatile[.mic] == "暫定")
 }
 
 @Test func liveDisplayKeepsTheVolatileTextWhenAnExistingUtteranceIsReplacedButClearsItForANewOne() {
@@ -413,10 +413,10 @@ private func prefixedUtterance(_ prefix: String?, id: UUID = UUID(), text: Strin
     var display = LiveDisplay()
     display.begin(prefix: "p1")
     display.apply(prefixedUtterance("p1", id: first, text: "L1"))
-    display.setVolatile("次の暫定", prefix: "p1")
+    display.setVolatile("次の暫定", source: .mic, prefix: "p1")
 
     #expect(display.apply(prefixedUtterance("p1", id: first, text: "L2")) == .replaced)
-    #expect(display.volatileText == "次の暫定")
+    #expect(display.volatile[.mic] == "次の暫定")
     #expect(display.apply(prefixedUtterance("p1", text: "次")) == .added)
-    #expect(display.volatileText == "")
+    #expect(display.volatile[.mic] == nil)
 }

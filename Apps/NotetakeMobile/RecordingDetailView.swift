@@ -134,7 +134,7 @@ struct RecordingDetailView: View {
 
     private var polishSection: some View {
         Section {
-            if let progress = finalizer.polishing[prefix] {
+            if let progress = finalizer.polisher.polishing[prefix] {
                 HStack {
                     ProgressView()
                     Text("整形中（\(progress)）")
@@ -143,7 +143,7 @@ struct RecordingDetailView: View {
                 Button(polishedText == nil ? "整形する" : "整形し直す") { finalizer.polish(prefix: prefix) }
                     .disabled(finalizer.isBusy(prefix) || finalText.isEmpty)
             }
-            if let error = finalizer.polishErrors[prefix] {
+            if let error = finalizer.polisher.errors[prefix] {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
         } header: {
