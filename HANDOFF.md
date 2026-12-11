@@ -12,6 +12,33 @@
 - **Watch**: 録音して20秒の小片をiPhoneへ送り、止めると終わりの印を送る。iPhoneがWatchの収録を`<開始時刻>-watch`というiPhoneの収録として保存する。Macへは届かない
 - `NotetakeEngine`（Speech・Foundation Models・FluidAudio）をMacとiPhoneで共有する。`NotetakeCore`はWatchもlinkするので、Speech・Foundation Models・FluidAudioをimportしない
 
+### コードの構造（どこに何があるか）
+
+| モジュール | 役目 | 場所 |
+|---|---|---|
+| `NotetakeCore` | 端末に依存しない純ロジック（Watchもlinkする。Speech・Foundation Models・FluidAudioをimportしない）。状態の判定・規則・形式。実行（Task・process・WCSession）は持たない | `Sources/NotetakeCore` |
+| `NotetakeEngine` | Speech・Foundation Models・FluidAudioを使う、MacとiPhone共通の実行部 | `Sources/NotetakeEngine` |
+| `notetaked` | Macのdaemon（CLI）。`serve`・`capture-daemon`・`finalize`・`polish`・`eval`など | `Sources/notetaked` |
+| Apps | Notetake（Mac）・NotetakeMobile（iPhone）・NotetakeWatch（Watch）。画面と、OSの口（WCSession・`BGContinuedProcessingTask`・メニューバー）の配線 | `Apps/` |
+
+`NotetakeEngine`のdir: `Recognition`（S・Dのライブ / 一括の認識）/ `Diarization`（話者分離）/ `Fusion`（合成）/ `Live`（ライブの収録）/ `Finalize`（収録後の確定の段取り）/ `Polish`（整形）/ `Watch`（Watchの小片の取り込み）。
+
+主な部品:
+
+- **ライブの収録**: `LiveRecordingSession`（1収録。archive・Reconciler・seq・session/deviceの記録・出来事の列。MacとiPhoneで共通）と`SourceLane`（1 sourceの認識と時刻。音声の入り方が2つ: `push`はiPhoneのように`feed`で渡す、`tail`はMacのように生音声ファイルの末尾を読む）。`Engine/Live`
+- **合成**: `FusionService`（端末ごとに1つ。modelの提供・`FusionGate`・ライブの待ち行列を持つ入口。Macはserveの寿命で1つ、iPhoneはapp全体で1つ）。`Engine/Fusion`。作りすぎ検査などの規則は`Core/Fusion`
+- **収録後の確定**: 一段目の取り込みは`FirstStageCommit`、二段目は`StageTwoRunner`、手順は`StandaloneFinalizer`（`Engine/Finalize`）。順番待ち・再試行・失敗の数え方の規則は`Core/Finalize`の`FinalizeJobQueue`・`FinalizeFailurePolicy`・`FinalizeOutcomePolicy`・`RefinalizeMarker`・`RawAudioPruner`で、MacとiPhoneが同じものを通る
+- **Mac**: `ServeSession`（serveの制御。収録の開始・停止・区切り・resumeの順序。`Sources/notetaked/Pipeline`）、`FinalizeQueue`（確定の子processの管理。`Sources/notetaked/Finalize`）、`ServeSupervisor`（appがserveを起動・再起動・見張る。`Apps/Notetake`）
+- **iPhone**: `MobileModel`が束ね役。確定は`MobileFinalizer`、Watchの受け取りは`WatchRelayCoordinator`・`WatchWakeTaskController`・`WatchListeningController`、整形は`MobilePolisher`（すべて`Apps/NotetakeMobile`）。表示の組み立て（`LiveDisplay`）はMacと共通で`Core/Reconcile`
+- **Watch**: `WatchRecorder`（録音と小片の切り出し）・`WatchChunkTransferQueue`（`WCSession`への転送。転送の規則は`Core/Watch`の`ChunkTransferLedger`）・`WatchWakeSender`（iPhoneを起こす合図）・`ChunkWriter`（`Apps/NotetakeWatch`）
+
+構造の作り替えで変わった振る舞い（これ以外は変えていない）:
+
+- **Macのライブの停止が`finish`になった**。最後の数秒の発話が出る。停止の指示（capture-daemonへの停止）と`.status`は先に出し、`finish`（最大約5秒）と収録を閉じる処理は裏で行う
+- **Macの合成の待ち行列がserveの寿命で1つになった**。区切り（`rotate`）の後も、合成の文脈が続く
+- **確定の試行回数を、MacでもiPhoneでも、認識の開始前に数える**（`FinalizeFailurePolicy.begin`）。途中で落ちても1回に数える
+- **手動の確定し直しは、試行回数を0に戻す**。自動の再試行を使い切った収録でも、確定し直しの1回の失敗で諦めにならない
+
 ### 層（L0〜L3）
 
 | 層 | 内容 |
@@ -64,7 +91,7 @@
 - 詳細と入れ替えの注意は`docs/ios-watch.md`
 
 ### Macで動いているもの（現行機能の要点）
-- 取り込みは`capture-daemon`（生音声をOS tmpへ書く）と`serve`（ライブの層L0〜L2・確定L3・出力・制御）の2process。収録中はL0→L1→L2が流れ（発話に話者は付けない）、収録の停止・区切りの後に、生音声全体を一括で文字起こし・話者分離して`final.md`と`speakers.json`を作る（L3）。Macの合成は1本で、serveの`FusionGate`が直列にし、ライブを優先、L3の二段目は行ごとにライブが空の時だけ進む
+- 取り込みは`capture-daemon`（生音声をOS tmpへ書く）と`serve`（ライブの層L0〜L2・確定L3・出力・制御）の2process。収録中はL0→L1→L2が流れ（発話に話者は付けない）、収録の停止・区切りの後に、生音声全体を一括で文字起こし・話者分離して`final.md`と`speakers.json`を作る（L3）。Macの合成は1本で、serveの寿命で1つの`FusionService`（中の`FusionGate`）が直列にし、ライブを優先、L3の二段目は行ごとにライブが空の時だけ進む。区切りの後も同じ待ち行列なので、合成の文脈（直前の確定発話）は続く
 - `serve`が落ちたら、appが間隔を伸ばしながら（1→2→4→…最大30秒）諦めず再起動し、メニューとライブパネルに「serveを起動 / 再起動」がある。serveの起動・終了・stderrと、serveが送るerror・log（確定の失敗の文を含む）は`~/Library/Logs/Notetake/serve.log`（1MBで`serve.log.1`へ退避）。固まったserve（`SIGSTOP`）も「serveを再起動」で強制終了して起動し直す
 - 常時インジケーター: ライブパネルとiPhoneアプリに音量グラフと状態を常に出す（ゼロ音声3秒・開始の猶予5秒・文字が出ない30秒・daemon無応答15秒は初期値）
 - エラー表示: アイコン（`exclamationmark.triangle` / `waveform`）+ メニュー1行 + ライブパネルの赤い帯。**エラーの状態が回復したら消える**（`ErrorBook`、keyごと）。操作を断ったエラーは10秒の一時表示、収録を止めると収録の処理のエラーは消える。`再開待ち`が10秒続くと`capture.<source>.retrying`のエラーになる。spec: `docs/superpowers/specs/2026-11-19-error-indicator-design.md`（末尾の実装で決めたことが正）
@@ -112,12 +139,23 @@
   - 設定Windowの用語集の操作（1行1語の入力・保存・保存後の`serve`への反映、読めない`glossary.json`のとき上書きしないこと）
   - 実収録の停止後に、L3の二段目（合成・`candidates.jsonl`）がserveで動くこと、用語集の保存後、次の収録から反映されること
   - 新しい収録の最初の発話が、Macのライブ表示から落ちないこと（`beginLive`が`.status`を結果の受け取りより先に送る形に変えた。順序の単体テストは無い）
+  - **ライブを共通の部品（`LiveRecordingSession`・`SourceLane`の`tail`）へ移した**分。実機（実収録・実daemon）では動かしていない。確かめること:
+    - 2 source（mic + system）の同時収録で、発話がsourceごとに正しい名前・機器で`timed.jsonl`に入ること
+    - resume（serveを強制終了して再起動した時の収録の再開）。`timed.jsonl`の`seq`が続き、`session` / `device`が二重にならないこと。収録の記録（`timed.jsonl`）を作る前に落ちた場合も、取り込みが止まらず新しく始まること
+    - `rotate`の連打で、収録の記録が混ざらないこと。旧収録の最後の発話が旧prefixで届くこと
+    - 停止の即時性（`stop`の直後にcapture-daemonが止まり、`.status(recording:false)`が出る）と、最後の数秒の発話が出ること。`daemon-realtest`で、強制終了からの回復と消灯中のsystem音声の取り込みが変わらないこと
+  - 区切りの後、新しい収録のライブ表示の始まりが、旧収録の`finish`（最大約5秒）を待つ。音声は先頭から読むので欠けない。遅れの大きさは実機で見る
+  - `ServeSession`の順序（停止の指示と`.status`を先に出す・`finish`は裏・resume・quit）には自動テストが無い（読んで確かめただけ）。順序の部品（`SerialWork`・`ServeLiveBridge`・`ServeResume`）だけテストがある
 - **iPhone**（`docs/ios-watch.md`に詳細）:
   - 実機のmic収録、Speech（S・D。シミュレーターではSpeechが使えない）、Foundation Models、FluidAudio、FOAの方位
   - 背面受信（Watch受信モード）とmic収録の両立（audio sessionの`.mixWithOthers`）
   - `BGContinuedProcessingTask`: 実機での継続時間と、bundle IDの接頭辞の識別子（`io.github.bash0c7.notetake.ios.finalize` / `....finalize.*`）が通るか。通らなければ前面だけで続く
   - 電池・発熱、区切りで新旧の文字起こしが並行する間のメモリ、「ファイル」appから`Documents`が見えること、画面の見た目
+  - app層の型（`MobileFinalizer`・`WatchRelayCoordinator`・`WatchWakeTaskController`・`WatchListeningController`・`MobilePolisher`など）は自動テストが無く、build通過までの確認。切り出した`@Observable`の型を経由する表示（`watchStatus`・`watchStreams`・`listeningMode`）が画面に更新されること
+  - 確定の中断からの再開（`MobileFinalizer`。`BGContinuedProcessingTask`の期限切れ・前面に戻った時に、先頭へ戻して続きから行くこと）
+  - ライブの音声が`LiveRecordingSession.feed` → `SourceLane`の2段（actorを2回またぐ）で届くので、音声の取りこぼしが無いこと（テストでは差が出ていない）
 - **Watch**: 手首を下げた時の挙動、終わりの印の送信、Watch→iPhone（受け取り箱→取り込み→`final.md`）の通し。watchOSシミュレーターのruntimeは入れていない（userの決定）ので、Watchのコードはコンパイルしただけ
+  - Watchの転送の部品を分けた（`WatchRecorder`・`WatchChunkTransferQueue`・`ChunkTransferLedger`）。配線と`WCSession`は自動テストが無い（規則だけ`ChunkTransferLedger`のテストで固めた）。確かめること: 小片の転送、失敗した小片の1回だけの再送、終わりの印の送信、`WCSession`が有効になる前に積み残した小片・印が、有効になった後に送られること
 - **話者分離**: 人の声での効果は未確認。合成fixtureで評価した（このMacの日本語の声は全て同じ音だったため、話速・声の高さ・声道の長さの読み替えで話者を作った）。**戻し方**（人の声で、同じ人が複数に分かれる過分割が増えた時）:
   - 場所: `Sources/NotetakeEngine/Diarization/OfflineSpeakerDiarization.swift`の`DiarizerTuning.offlineTuned`（`clusteringThreshold: 0.875`、`clusteringThresholdWithSpeakers: 0.7`、`vbxFa: 0.3`、`minSegmentDuration: 0.5`）
   - 過分割が増えた時: まず`clusteringThreshold`を上げる（0.9。合成では`3-backchannel`のDERが悪化する）。それでも直らなければ`vbxFa`を改修前の0.07へ戻す（過統合が戻る）。全部戻すなら`defaultTuning(for: .offline)`を`.fluidAudioDefault`（`threshold` 0.6、`Fa` 0.07、`minSegmentDuration` 1.0）にする
@@ -143,7 +181,7 @@
   - 4文字以上の共通語幹（「いたしま」など）をはさむ1箇所の肯定と否定の反転、共通区間をはさむ複数箇所の混合が通りうる（候補間の切り替えを共通する4文字以上の区間の中だけに限った規則の帰結）
 - **候補間の誤った選択は防げない**: S・Dのどちらかが間違った語を出し、合成がその間違いを選ぶことがある。`tech-terms`では、ライブの合成が「アクター」を「アクティ」に書き換えて採用した（L2のCERがL1と同じ0.2333）。候補のどちらにも無い語は直せない
 - **削りすぎ検査は、用語と字を一部共有する言い間違いの置換で、短文を誤って不採用にしうる**（不採用はL1に倒れるだけ）
-- **Macの整形（`notetaked polish`）はserveの`FusionGate`の外**。別processで起動するので、収録中に押すとライブの合成とmodelを同時に呼ぶ（iPhoneは同じgateを通す）
+- **Macの整形（`notetaked polish`）はserveの`FusionService`（`FusionGate`）の外**。別processで起動するので、収録中に押すとライブの合成とmodelを同時に呼ぶ（iPhoneは同じ`FusionService`を通す）
 - **生音声は7日で消える**（iPhone。確定が済んだものを起動時に消す）。確定し直し（人数を指定した話者分離のやり直し）ができるのは、生音声がある間だけ。Macの生音声は`$TMPDIR/notetake-capture/`でOS任せ
 - **合成は端末ごとに1本の待ち行列で、未処理の上限は3**。超えると古い発話の合成を諦めてL1のままにする。停止・区切りでは、合成の残りを最大5秒待ち、間に合わなかった分はL1のまま閉じる（L3の二段目が合成し直す）
 - L3が一括認識した文は、ライブのL1より悪いことがある（longの用語集なしで、L3 0.0390〜0.0422 > L1 0.0292〜0.0325）。二段目の合成は、候補に無い内容を足さないので、一括認識の誤りを直せない時がある

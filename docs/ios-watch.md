@@ -45,8 +45,10 @@ iPhoneとWatchに関わる状態・注意・未確認をここに置く。Mac側
 ## 実機で未確認
 
 - **iPhone**: 実機のmic収録（AVCaptureSession → 16kHz変換 → 生音声）、実機のSpeech（S・D）、Foundation Models、FluidAudio、FOAの方位、背面（`UIBackgroundModes: audio`）での収録の継続と電池・発熱、背面受信とmic収録の両立、「ファイル」appから`Documents`が見えること、画面の見た目（ライブ・一覧・詳細・用語集の編集）、区切りの実機での連続性（新旧の文字起こしが一時的に並行する間のメモリ）
+- **構造の作り替えの分（iPhone）**: app層の型（`MobileFinalizer`・`WatchRelayCoordinator`・`WatchWakeTaskController`・`WatchListeningController`・`MobilePolisher`）は自動テストが無い。確定の中断からの再開（`MobileFinalizer`）。ライブの音声が`LiveRecordingSession.feed` → `SourceLane`の2段で届くので、音声の取りこぼしが無いこと
 - **`BGContinuedProcessingTask`**: 識別子は`io.github.bash0c7.notetake.ios.finalize`（固定）と`....finalize.*`（ワイルドカード）。bundle IDの接頭辞を持たない識別子は規則に合わないため、使っていない。実機でどちらが通るか、実機での継続時間、前面を離れても確定が続くか、システムUIの進み具合の表示、期限切れの取り消しから前面に戻って続きから行くか
 - **Watch**: 手首を下げた時の挙動、終わりの印の送信（`transferFile`）とiPhoneが近くに無い間の保持・後での到着、アプリが落ちた後の印の再送、Watch→iPhone（`didReceive` → 受け取り箱 → 取り込み → `final.md`）の通し。watchOSシミュレーターを使っていないので、Watchのコードはコンパイルしただけで、結合テストは`WatchRecordingIngest`（iPhone側の受け口の1つ内側）から
+- **構造の作り替えの分（Watch）**: 転送の部品を分けた（`WatchRecorder`・`WatchChunkTransferQueue`・`ChunkTransferLedger`）。確かめること: 小片の転送、失敗した小片の1回だけの再送、終わりの印の送信、`WCSession`が有効になる前に積み残した小片・印が有効になった後に送られること。配線と`WCSession`には自動テストが無い
 - 実機のSpeechでWatch小片に対するL1・L2の質。小片をまとめて流すとDの10秒の取り下げ（実時間の時計）でL2が弱くなりうる。L3は影響を受けない
 - 以前のWatch継続収録の未確認（R3: 20秒ごとの起こしを1時間 / R4: 背面でSpeechAnalyzerが確定結果を出すか / R6 / R7: 無音再生の1時間・中断からの再開・電池 / R8）、2時間・8時間の連続、中断（通話・Siri・AirPods・アラーム）でWatch行が警告になるまで、ζの1時間あたりの電池（目標3%/時以下。userが着けて測る必要がある）
 - 参考値: Watchは約30分で10%減った例がある（画面の点灯を含みうる）。タイマーでWatchの収録が`halted`になり、再開は手動だった

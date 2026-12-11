@@ -25,12 +25,12 @@ Mac・iPhone・Watchの間に接続（ペアリング）は無い。端末ごと
 
 | 部品 | 場所 | 役割 |
 |---|---|---|
-| `notetaked` | `Sources/notetaked` | Macのdaemon（CLI）。`capture-daemon`でマイクとsystem音声を生音声として書き、`serve`で収録の開始・停止・区切り、ライブの文字起こし（L0〜L2）、収録後の確定（L3）、`final.md`の生成を行う。ほかに`polish`（Foundation Modelsで`<prefix>.polished.md`を作る）、`render`（`<prefix>.timed.jsonl`から`final.md`を作り直す）、`transcribe`（音声ファイル1本の文字起こし）、`finalize`（生音声ディレクトリを一括で文字起こしと話者分離。serveが内部で呼ぶ）、`eval`（層ごとのCERと話者分離のDERを測る） |
-| `NotetakeCore` | `Sources/NotetakeCore` | 共有ロジック（Watchもlinkする。Speech・Foundation Models・FluidAudioは入れない）。生音声の形式と時刻の基準点 / Segment / Reconciler / LocationLabel / DirectionEstimator / 合成の作りすぎ検査 / Watchの収録の組み立てなど |
-| `NotetakeEngine` | `Sources/NotetakeEngine` | MacとiPhoneで共通のエンジン。Speech・Foundation Models・FluidAudioを使う。ライブの2系統の文字起こしと合成、収録後の確定（L3の二段）、用語集、整形、Watchの小片の取り込み |
-| Notetake.app | `Apps/Notetake` | メニューバーapp。capture-daemonとserveを子processとして起動・監視・再起動・終了し、メニューにsourceごとの取り込みの状態を出す。ライブパネル（本文・操作ボタン・入力デバイス選択）、設定Window（保存先・名前・用語集）、「収録の話者」windowを持つ |
-| NotetakeMobile | `Apps/NotetakeMobile` | iPhone app。単独で収録し、ライブの3層と収録後の確定（L3）・話者分離・整形をiPhoneの中で行う（iPhone 16eは空間音声FOAで方位付き）。収録の一覧・詳細・話者の名前付け・人数を指定した確定し直し・用語集の編集がある。Watchの小片を受け取り、Watchの収録として保存する |
-| NotetakeWatch | `Apps/NotetakeWatch` | Watch app。手首を下げても録れ続け、20秒のAAC小片を`WCSession.transferFile`でiPhoneへ送り、小片ごとに`sendMessage`の合図でiPhoneを起こす。止めると終わりの印（最後の小片の番号）を送る。表示は最小（色の点と1行と触覚） |
+| `notetaked` | `Sources/notetaked` | Macのdaemon（CLI）。`capture-daemon`でマイクとsystem音声を生音声として書き、`serve`で収録の開始・停止・区切り、ライブの文字起こし（L0〜L2）、収録後の確定（L3）、`final.md`の生成を行う（serveの制御は`ServeSession`、確定の子processは`FinalizeQueue`）。ほかに`polish`（Foundation Modelsで`<prefix>.polished.md`を作る）、`render`（`<prefix>.timed.jsonl`から`final.md`を作り直す）、`transcribe`（音声ファイル1本の文字起こし）、`finalize`（生音声ディレクトリを一括で文字起こしと話者分離。serveが内部で呼ぶ）、`eval`（層ごとのCERと話者分離のDERを測る） |
+| `NotetakeCore` | `Sources/NotetakeCore` | 端末に依存しない純ロジック（Watchもlinkする。Speech・Foundation Models・FluidAudioは入れない）。生音声の形式と時刻の基準点 / Segment / Reconciler / 合成の作りすぎ検査 / 収録後の確定の規則（順番待ち・再試行・失敗の数え方）/ Watchの小片の転送の規則と収録の組み立てなど。実行（Task・process・`WCSession`）は持たない |
+| `NotetakeEngine` | `Sources/NotetakeEngine` | MacとiPhoneで共通のエンジン。Speech・Foundation Models・FluidAudioを使う。dirは`Recognition`（認識）/ `Diarization`（話者分離）/ `Fusion`（合成）/ `Live`（ライブの収録）/ `Finalize`（確定の段取り）/ `Polish`（整形）/ `Watch`（Watchの小片の取り込み）。ライブの1収録は`LiveRecordingSession`、1 sourceの認識は`SourceLane`、合成の入口は`FusionService`、収録後の確定の手順は`StandaloneFinalizer`（一段目の取り込み`FirstStageCommit`、二段目`StageTwoRunner`） |
+| Notetake.app | `Apps/Notetake` | メニューバーapp。capture-daemonとserveを子processとして起動・監視・再起動・終了し、メニューにsourceごとの取り込みの状態を出す。ライブパネル（本文・操作ボタン・入力デバイス選択）、設定Window（保存先・名前・用語集）、「収録の話者」windowを持つ。serveの起動・再起動・見張りは`ServeSupervisor` |
+| NotetakeMobile | `Apps/NotetakeMobile` | iPhone app。単独で収録し、ライブの3層と収録後の確定（L3）・話者分離・整形をiPhoneの中で行う（iPhone 16eは空間音声FOAで方位付き）。収録の一覧・詳細・話者の名前付け・人数を指定した確定し直し・用語集の編集がある。Watchの小片を受け取り、Watchの収録として保存する。`MobileModel`が束ね役で、確定は`MobileFinalizer`、Watchの受け取りは`WatchRelayCoordinator`が持つ |
+| NotetakeWatch | `Apps/NotetakeWatch` | Watch app。手首を下げても録れ続け、20秒のAAC小片を`WCSession.transferFile`でiPhoneへ送り、小片ごとに`sendMessage`の合図でiPhoneを起こす。止めると終わりの印（最後の小片の番号）を送る。表示は最小（色の点と1行と触覚）。録音は`WatchRecorder`、転送は`WatchChunkTransferQueue`（規則はCoreの`ChunkTransferLedger`） |
 
 出力: `<prefix>.live.txt` / `.timed.jsonl`（全record。発話の改訂の履歴を含む）/ `.final.md`（`HH:mm:ss **話者**（場所）: 本文`）/ `.speakers.json`（話者ごとの名前と発話秒数）/ `.polished.md` / `.candidates.jsonl`（L3の二段目の候補）。形式はMacとiPhoneで同じ。収録中の発話には話者を付けず、micは自分の名前、systemは「リモート」と表示する。収録の停止または区切りの後に、その収録の生音声全体を一括で文字起こしと話者分離（L3）し、話者付きの`.final.md`と`.speakers.json`を書く。話者の名前は付けられ、人数を指定して確定し直せる（Macはメニューの「収録の話者」window、iPhoneは収録の詳細）。
 
