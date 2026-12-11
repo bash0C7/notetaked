@@ -30,4 +30,11 @@ import Testing
         let early = [EvalRow(fixture: "silence", layer: "live-L1", cer: 1, firstTextMS: 900, finalLagMS: -250)]
         #expect(try EvalRow.render(early, json: false) == "silence\tlive-L1\t1.0000\t900\t-250")
     }
+
+    @Test func diarizeRowsHaveDERSpeakerCountAndRealtimeFactor() throws {
+        let row = DiarizeEvalRow(
+            fixture: "conv-4-meeting", layer: "diarize:offline", der: 0.1589, speakers: 4, referenceSpeakers: 4,
+            realtimeFactor: 117.34, missSeconds: 0.1, falseAlarmSeconds: 0, confusionSeconds: 8.8)
+        #expect(try DiarizeEvalRow.render([row], json: false) == "conv-4-meeting\tdiarize:offline\t0.1589\t4/4\t117.3")
+    }
 }

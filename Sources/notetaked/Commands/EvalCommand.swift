@@ -22,6 +22,12 @@ struct Eval: AsyncParsableCommand {
             音声の最初の発話開始からではない。
             finalLagMSは、音声の終わりから、最後の確定結果が届くまでのms。音声の終わりより前に届いていれば負。確定が無ければ `-`。
             batchの2列は `-`。
+
+            WAVの隣に正解の話者区間 `<name>.rttm` があれば、話者分離の `diarize:<設定>` の行を足す。
+            タブ区切りで `<fixture>\\t<layer>\\t<der>\\t<推定話者数>/<正解話者数>\\t<実時間の何倍か>`。
+            derは正解の区間の境界の前後0.25秒を外した誤り率（FluidAudioの`DiarizationDER`）。
+            実時間の何倍かは、modelの準備を含む壁時計で割った値。設定は既定で改修前の既定と今の既定。
+            `--diarize-variant`（書式は `kind[:key=value,...]`）で足す。`--diarize-grid`で比較用の全設定を回す。
             """
     )
 
@@ -37,25 +43,87 @@ struct Eval: AsyncParsableCommand {
     @Flag(help: "Print a JSON array instead of tab separated lines")
     var json = false
 
+    @Option(
+        name: .customLong("diarize-variant"),
+        help: "Diarization setting to measure for WAVs with a .rttm, e.g. offline:threshold=0.8,speakers=ref (repeatable)")
+    var diarizeVariants: [String] = []
+
+    @Flag(name: .customLong("diarize-grid"), help: "Measure every diarization setting in the comparison grid")
+    var diarizeGrid = false
+
     func run() async throws {
-        #if canImport(Speech)
-        guard #available(macOS 26, iOS 26, *) else {
-            throw ValidationError("eval requires macOS 26 or later")
+        let transcribed = wavFiles.filter { hasFile($0, suffix: referenceSuffix) }
+        let diarized = wavFiles.filter { hasFile($0, suffix: ".rttm") }
+        guard !transcribed.isEmpty || !diarized.isEmpty else {
+            throw ValidationError("none of the WAV files has a \(referenceSuffix) or .rttm next to it")
         }
-        let rows = try await measure()
-        print(try EvalRow.render(rows, json: json))
-        #else
-        throw ValidationError("Speech framework is unavailable on this platform")
-        #endif
+        var rows: [EvalRow] = []
+        if !transcribed.isEmpty {
+            #if canImport(Speech)
+            guard #available(macOS 26, iOS 26, *) else {
+                throw ValidationError("eval requires macOS 26 or later")
+            }
+            rows = try await measure(transcribed)
+            #else
+            throw ValidationError("Speech framework is unavailable on this platform")
+            #endif
+        }
+        let diarizeRows = try await measureDiarization(diarized)
+        if json {
+            guard rows.isEmpty || diarizeRows.isEmpty else {
+                throw ValidationError("--json prints one kind of row at a time. Pass only WAVs with a reference text or only WAVs with a .rttm")
+            }
+            print(try diarizeRows.isEmpty ? EvalRow.render(rows, json: true) : DiarizeEvalRow.render(diarizeRows, json: true))
+        } else {
+            let blocks = [try EvalRow.render(rows, json: false), try DiarizeEvalRow.render(diarizeRows, json: false)]
+            print(blocks.filter { !$0.isEmpty }.joined(separator: "\n"))
+        }
+    }
+
+    private func hasFile(_ wav: String, suffix: String) -> Bool {
+        FileManager.default.fileExists(atPath: URL(fileURLWithPath: wav).deletingPathExtension().path + suffix)
+    }
+
+    private func measureDiarization(_ files: [String]) async throws -> [DiarizeEvalRow] {
+        var variants: [DiarizationVariant] = []
+        for spec in diarizeVariants {
+            guard let variant = DiarizationVariant(spec: spec) else {
+                throw ValidationError("invalid --diarize-variant: \(spec)")
+            }
+            variants.append(variant)
+        }
+        if diarizeGrid { variants += DiarizationEval.grid }
+        if variants.isEmpty { variants = [DiarizationEval.baseline, DiarizationEval.current] }
+        var seen: Set<String> = []
+        variants = variants.filter { seen.insert($0.label).inserted }
+
+        var rows: [DiarizeEvalRow] = []
+        for path in files {
+            let url = URL(fileURLWithPath: path)
+            let reference = DiarizationScoring.parseRTTM(
+                try String(contentsOfFile: url.deletingPathExtension().path + ".rttm", encoding: .utf8))
+            for variant in variants {
+                FileHandle.standardError.write(Data("eval: \(url.lastPathComponent) diarize \(variant.label)\n".utf8))
+                let result = try await DiarizationEval.evaluate(variant: variant, wav: url, reference: reference)
+                rows.append(
+                    DiarizeEvalRow(
+                        fixture: url.deletingPathExtension().lastPathComponent, layer: "diarize:\(variant.label)",
+                        der: result.score.der, speakers: result.score.estimatedSpeakers,
+                        referenceSpeakers: result.score.referenceSpeakers, realtimeFactor: result.realtimeFactor,
+                        missSeconds: result.score.missSeconds, falseAlarmSeconds: result.score.falseAlarmSeconds,
+                        confusionSeconds: result.score.confusionSeconds))
+            }
+        }
+        return rows
     }
 
     #if canImport(Speech)
     @available(macOS 26, iOS 26, *)
-    private func measure() async throws -> [EvalRow] {
+    private func measure(_ files: [String]) async throws -> [EvalRow] {
         let selectedLocale = Locale(identifier: locale)
         try await Transcriber.ensureAssets(locale: selectedLocale)
         var rows: [EvalRow] = []
-        for path in wavFiles {
+        for path in files {
             let url = URL(fileURLWithPath: path)
             let name = url.deletingPathExtension().lastPathComponent
             let reference = try String(
@@ -108,6 +176,30 @@ struct EvalRow: Codable, Equatable {
             let first = row.firstTextMS.map(String.init) ?? "-"
             let lag = row.finalLagMS.map(String.init) ?? "-"
             return "\(row.fixture)\t\(row.layer)\t\(String(format: "%.4f", row.cer))\t\(first)\t\(lag)"
+        }.joined(separator: "\n")
+    }
+}
+
+/// 話者分離の1設定と1fixtureの組の結果
+struct DiarizeEvalRow: Codable, Equatable {
+    var fixture: String
+    var layer: String
+    var der: Double
+    var speakers: Int
+    var referenceSpeakers: Int
+    var realtimeFactor: Double
+    var missSeconds: Double
+    var falseAlarmSeconds: Double
+    var confusionSeconds: Double
+
+    static func render(_ rows: [DiarizeEvalRow], json: Bool) throws -> String {
+        if json {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            return String(decoding: try encoder.encode(rows), as: UTF8.self)
+        }
+        return rows.map { row in
+            "\(row.fixture)\t\(row.layer)\t\(String(format: "%.4f", row.der))\t\(row.speakers)/\(row.referenceSpeakers)\t\(String(format: "%.1f", row.realtimeFactor))"
         }.joined(separator: "\n")
     }
 }
