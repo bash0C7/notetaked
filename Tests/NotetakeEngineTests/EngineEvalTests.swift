@@ -22,7 +22,7 @@ final class EngineDiarizationEvalTests: XCTestCase {
         for name in Self.fixtures {
             let wav = try XCTUnwrap(bundle.url(forResource: name, withExtension: "wav", subdirectory: "Fixtures/eval"))
             let rttm = try XCTUnwrap(bundle.url(forResource: name, withExtension: "rttm", subdirectory: "Fixtures/eval"))
-            let reference = DiarizationScoring.parseRTTM(try String(contentsOf: rttm, encoding: .utf8))
+            let reference = RTTM.parse(try String(contentsOf: rttm, encoding: .utf8))
             let result: DiarizationEval.Result
             do {
                 result = try await DiarizationEval.evaluate(variant: DiarizationEval.current, wav: wav, reference: reference)

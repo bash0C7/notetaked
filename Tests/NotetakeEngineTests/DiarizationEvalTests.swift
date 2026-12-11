@@ -46,7 +46,7 @@ final class DiarizationEvalTests: XCTestCase {
     }
 
     private func reference(_ name: String) throws -> [SpeakerTurn] {
-        DiarizationScoring.parseRTTM(try String(contentsOf: try fixtureURL(name, "rttm"), encoding: .utf8))
+        RTTM.parse(try String(contentsOf: try fixtureURL(name, "rttm"), encoding: .utf8))
     }
 
     /// modelを取得できない環境ではtestをskipする

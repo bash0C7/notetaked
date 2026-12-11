@@ -245,7 +245,7 @@ final class AppModel {
     func glossaryText() -> String {
         do {
             glossaryError = nil
-            return GlossaryFile.lines(from: try GlossaryFile.readTerms(from: GlossaryFile.defaultURL))
+            return GlossaryStore.lines(from: try GlossaryStore.readTerms(from: GlossaryStore.defaultURL))
         } catch {
             glossaryError = "用語集を読めません: \(error.localizedDescription)"
             return ""
@@ -255,10 +255,10 @@ final class AppModel {
     /// 1行1語の入力を保存する。serveは用語集を収録の始めと二段目の始めに引き直すので、再起動はせず、次の収録から反映する
     /// （再起動すると、serveが持つ収録後の確定を中断してしまう）。読めない既存のファイルは上書きしない
     func saveGlossary(lines text: String) {
-        let terms = GlossaryFile.terms(fromLines: text)
+        let terms = GlossaryStore.terms(fromLines: text)
         do {
-            guard terms != (try GlossaryFile.readTerms(from: GlossaryFile.defaultURL)) else { return }
-            try GlossaryFile.writeTerms(terms, to: GlossaryFile.defaultURL)
+            guard terms != (try GlossaryStore.readTerms(from: GlossaryStore.defaultURL)) else { return }
+            try GlossaryStore.writeTerms(terms, to: GlossaryStore.defaultURL)
             glossaryError = nil
         } catch {
             glossaryError = "用語集を保存できません: \(error.localizedDescription)"

@@ -63,7 +63,7 @@ struct Serve: AsyncParsableCommand {
     /// 読めない用語集は空として続け、理由をstderr（serve.log）へ出す
     private static func glossaryProvider(glossaryURL: URL, owner: String, outputDirectory: URL) -> @Sendable () -> Glossary {
         {
-            GlossarySources.load(glossaryURL: glossaryURL, owner: owner, outputDirectory: outputDirectory) { reason in
+            GlossaryBuilder.load(glossaryURL: glossaryURL, owner: owner, outputDirectory: outputDirectory) { reason in
                 FileHandle.standardError.write(Data("serve: \(reason)\n".utf8))
             }
         }
@@ -97,7 +97,7 @@ struct Serve: AsyncParsableCommand {
         let device = DeviceIdentity.load()
         let archive = SessionArchive()
         let stdioControl = StdioControl()
-        let glossaryURL = glossaryPath.map { URL(fileURLWithPath: $0) } ?? GlossaryFile.defaultURL
+        let glossaryURL = glossaryPath.map { URL(fileURLWithPath: $0) } ?? GlossaryStore.defaultURL
         let glossaryProvider = Self.glossaryProvider(glossaryURL: glossaryURL, owner: owner, outputDirectory: outputURL)
         let fusionModel = SharedFusionModel()
         let fusionGate = FusionGate()

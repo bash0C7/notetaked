@@ -70,8 +70,8 @@ final class MobileFinalizer {
                 },
                 fusionModel: { FoundationModelFuser.makeIfAvailable() },
                 glossary: { owner in
-                    GlossarySources.load(
-                        glossaryURL: GlossaryFile.defaultURL, owner: owner, outputDirectory: documents
+                    GlossaryBuilder.load(
+                        glossaryURL: GlossaryStore.defaultURL, owner: owner, outputDirectory: documents
                     ) { Diag.log("glossary: \($0)") }
                 },
                 gate: gate, isRecordingOpen: isRecordingOpen))

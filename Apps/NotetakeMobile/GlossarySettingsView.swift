@@ -43,7 +43,7 @@ struct GlossarySettingsView: View {
 
     private func load() {
         do {
-            saved = GlossaryFile.lines(from: try GlossaryFile.readTerms(from: GlossaryFile.defaultURL))
+            saved = GlossaryStore.lines(from: try GlossaryStore.readTerms(from: GlossaryStore.defaultURL))
             draft = saved
             loaded = true
             error = nil
@@ -55,9 +55,9 @@ struct GlossarySettingsView: View {
     /// 保存に失敗した時は下書きを残し、保存済みの内容と食い違ったままにして保存ボタンを生かす
     private func commit() {
         guard loaded, draft != saved else { return }
-        let terms = GlossaryFile.terms(fromLines: draft)
+        let terms = GlossaryStore.terms(fromLines: draft)
         do {
-            try GlossaryFile.writeTerms(terms, to: GlossaryFile.defaultURL)
+            try GlossaryStore.writeTerms(terms, to: GlossaryStore.defaultURL)
             saved = draft
             error = nil
         } catch {

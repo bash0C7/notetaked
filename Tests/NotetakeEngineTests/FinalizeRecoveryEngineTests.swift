@@ -80,7 +80,7 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
     private func finalizer(
         engines: @escaping @Sendable (CaptureSessionInfo, Glossary, @escaping @Sendable (String) -> Void) async throws -> FinalizeEngines,
         model: (any FusionModel)? = nil, now: @escaping @Sendable () -> Date = { Date() },
-        glossary: @escaping @Sendable (String) -> Glossary = { GlossarySources.assemble(base: Glossary(), owner: $0, pastSpeakerNames: []) },
+        glossary: @escaping @Sendable (String) -> Glossary = { GlossaryBuilder.assemble(base: Glossary(), owner: $0, pastSpeakerNames: []) },
         isRecordingOpen: @escaping @Sendable (String) async -> Bool = { _ in false }
     ) -> StandaloneFinalizer {
         StandaloneFinalizer(
@@ -673,9 +673,9 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         let target = finalizer(
             engines: { _, _, _ in fakeEngines() }, model: model,
             glossary: { owner in
-                GlossarySources.assemble(
+                GlossaryBuilder.assemble(
                     base: Glossary(terms: ["Notetake"]), owner: owner,
-                    pastSpeakerNames: GlossarySources.pastSpeakerNames(in: documents))
+                    pastSpeakerNames: GlossaryBuilder.pastSpeakerNames(in: documents))
             })
         try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
         let fractions = FractionLog()
@@ -767,18 +767,5 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         let speakers = try await target.speakers(prefix: prefix)
         XCTAssertEqual(speakers?.speakers.first { $0.id == "s1" }?.name, "田中")
         XCTAssertTrue(try text(prefix, "final.md").contains("田中"))
-    }
-
-    // MARK: - 進み具合
-
-    func testTheMeterAveragesEverySourceAndStageAndNeverGoesBack() {
-        var meter = FinalizeProgressMeter(sources: [.mic, .system])
-        XCTAssertEqual(meter.fraction, 0)
-        meter.update(source: .mic, stage: .transcribe, fraction: 1)
-        meter.update(source: .mic, stage: .diarize, fraction: 1)
-        XCTAssertEqual(meter.fraction, 0.5)
-        meter.update(source: .mic, stage: .transcribe, fraction: 0.2)
-        XCTAssertEqual(meter.fraction, 0.5, "巻き戻って報告されても表示は戻さない")
-        XCTAssertEqual(FinalizeProgressMeter(sources: []).fraction, 1)
     }
 }

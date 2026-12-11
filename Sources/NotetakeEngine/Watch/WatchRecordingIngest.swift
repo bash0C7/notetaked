@@ -37,7 +37,7 @@ public enum WatchRecordingCloseReason: String, Codable, Sendable {
 }
 
 /// Watchの1回の収録（Watch側のsession id）が、iPhoneの1つの収録のどれにあたるか。再起動をまたいで残す
-public struct WatchRecordingState: Codable, Sendable, Equatable {
+public struct WatchIngestedRecording: Codable, Sendable, Equatable {
     public var session: String
     public var prefix: String
     public var device: String
@@ -141,7 +141,7 @@ public actor WatchRecordingIngest {
 
     private let configuration: Configuration
     private let gate = AsyncGate()
-    private var book: [String: WatchRecordingState]
+    private var book: [String: WatchIngestedRecording]
     private var live: [String: Live] = [:]
     /// ライブ処理を始められず、小片を残している収録。同じ失敗のlogを再試行のたびに出さないための印
     private var retrying: Set<String> = []
@@ -149,7 +149,7 @@ public actor WatchRecordingIngest {
     public init(configuration: Configuration) {
         self.configuration = configuration
         do {
-            book = try JSONFile.read([String: WatchRecordingState].self, from: configuration.stateURL) ?? [:]
+            book = try JSONFile.read([String: WatchIngestedRecording].self, from: configuration.stateURL) ?? [:]
         } catch {
             configuration.log("Watchの収録の状態を読めません（空から始めます）: \(error)")
             book = [:]
@@ -158,7 +158,7 @@ public actor WatchRecordingIngest {
 
     // MARK: - 問い合わせ
 
-    public func state(session: String) -> WatchRecordingState? { book[session] }
+    public func ingested(session: String) -> WatchIngestedRecording? { book[session] }
 
     /// まだ閉じていない（小片が届き続けるかもしれない）収録のprefix。起動時の回復が確定の対象から外すのに使う
     public func openPrefixes() -> Set<String> {
@@ -435,13 +435,13 @@ public actor WatchRecordingIngest {
         return created
     }
 
-    private func makeState(session: String, first: WatchChunkMetadata?, device: String? = nil) -> WatchRecordingState {
+    private func makeState(session: String, first: WatchChunkMetadata?, device: String? = nil) -> WatchIngestedRecording {
         let startMS = Int64(session) ?? first?.startAtMS ?? configuration.nowMS()
         let used = Set(book.values.map(\.prefix))
         let prefix = WatchRecordingPrefix.make(startMS: startMS, timeZone: configuration.timeZone) {
             used.contains($0) || configuration.prefixTaken($0)
         }
-        let state = WatchRecordingState(
+        let state = WatchIngestedRecording(
             session: session, prefix: prefix, device: first?.device ?? device ?? "", deviceName: first?.deviceName ?? "Apple Watch",
             owner: first?.owner ?? "", assembly: WatchRecordingAssembly(),
             // 最初の小片の途中で落ちても、開き直した時に生音声を先頭へ戻せるように（nilだと戻さず、書きかけが二重になる）

@@ -1,6 +1,6 @@
 import XCTest
 
-@testable import NotetakeEngine
+@testable import NotetakeCore
 
 final class FinalizeJobKindTests: XCTestCase {
     func testAnInterruptedJobWhoseFirstStageIsDoneResumesWithOnlyTheSecondStage() {

@@ -1,8 +1,7 @@
 import Foundation
-import NotetakeCore
 
 /// 合成へ渡す用語集の材料を集める。用語は設定の`glossary.json`、話者の名前はownerと、その端末の過去の収録で付けた名前
-public enum GlossarySources {
+public enum GlossaryBuilder {
     /// 過去の収録のうち、話者の名前を読む数。名前の付いた収録が古い順に溜まっても、毎回全部を読まないため
     public static let pastSessionLimit = 100
 

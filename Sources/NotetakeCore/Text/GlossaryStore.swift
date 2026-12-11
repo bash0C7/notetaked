@@ -2,7 +2,7 @@ import Foundation
 
 /// 設定の`glossary.json`のうち、用語（`terms`）の読み書き。設定画面（Core以外に依存しないmac app）と`serve`が同じ形を使う。
 /// 話者の名前（`speakerNames`）など、他のkeyは書き換えない
-public enum GlossaryFile {
+public enum GlossaryStore {
     /// 既定の置き場所。`serve`の`--glossary`で上書きできる
     public static var defaultURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]

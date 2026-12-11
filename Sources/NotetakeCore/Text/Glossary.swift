@@ -17,6 +17,15 @@ public struct Glossary: Codable, Sendable, Equatable {
         return (terms + speakerNames).filter { seen.insert($0).inserted }
     }
 
+    /// 話者名を1つ足した用語集。すでに入っていれば足さない。
+    /// `GlossaryBuilder.assemble`と違い空白の整形や空の名前の除外をしない（確定の二段目へ渡す時にownerをそのまま足す、今の動きのまま）
+    public func withSpeaker(_ name: String) -> Glossary {
+        guard !speakerNames.contains(name) else { return self }
+        var copy = self
+        copy.speakerNames.append(name)
+        return copy
+    }
+
     private enum CodingKeys: String, CodingKey {
         case terms
         case speakerNames

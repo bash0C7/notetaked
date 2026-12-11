@@ -1,9 +1,8 @@
-import NotetakeCore
 import XCTest
 
-@testable import NotetakeEngine
+@testable import NotetakeCore
 
-final class GlossarySourcesTests: XCTestCase {
+final class GlossaryBuilderTests: XCTestCase {
     private func directory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("glossary-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -25,7 +24,7 @@ final class GlossarySourcesTests: XCTestCase {
         try writeSpeakers(["佐藤"], prefix: "2026-12-10-100000", in: dir)
         try Data("not json".utf8).write(to: SpeakersFile.url(prefix: "2026-12-05-100000", directory: dir))
 
-        XCTAssertEqual(GlossarySources.pastSpeakerNames(in: dir), ["佐藤", "田中"])
+        XCTAssertEqual(GlossaryBuilder.pastSpeakerNames(in: dir), ["佐藤", "田中"])
     }
 
     func testPastSpeakerNamesReadsOnlyTheNewestSessionsUpToTheLimit() throws {
@@ -33,12 +32,12 @@ final class GlossarySourcesTests: XCTestCase {
         try writeSpeakers(["古い人"], prefix: "2026-01-01-000000", in: dir)
         try writeSpeakers(["新しい人"], prefix: "2026-12-01-000000", in: dir)
 
-        XCTAssertEqual(GlossarySources.pastSpeakerNames(in: dir, limit: 1), ["新しい人"])
+        XCTAssertEqual(GlossaryBuilder.pastSpeakerNames(in: dir, limit: 1), ["新しい人"])
     }
 
     func testAssembleAddsOwnerAndPastNamesWithoutDuplicatesOrBlanks() {
         let base = Glossary(terms: ["notetaked", " ", "notetaked"], speakerNames: ["手書きの名前"])
-        let glossary = GlossarySources.assemble(base: base, owner: "私", pastSpeakerNames: ["田中", "私", "手書きの名前"])
+        let glossary = GlossaryBuilder.assemble(base: base, owner: "私", pastSpeakerNames: ["田中", "私", "手書きの名前"])
 
         XCTAssertEqual(glossary.terms, ["notetaked"])
         XCTAssertEqual(glossary.speakerNames, ["手書きの名前", "私", "田中"])

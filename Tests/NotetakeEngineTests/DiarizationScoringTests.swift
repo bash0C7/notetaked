@@ -9,18 +9,8 @@ final class DiarizationScoringTests: XCTestCase {
         SPEAKER conv 1 3.000 1.500 <NA> <NA> B <NA> <NA>
         """
 
-    func testParseRTTMReadsSpeakerLinesAsMilliseconds() {
-        XCTAssertEqual(
-            DiarizationScoring.parseRTTM(rttm),
-            [SpeakerTurn(speaker: "A", startMS: 400, endMS: 2400), SpeakerTurn(speaker: "B", startMS: 3000, endMS: 4500)])
-    }
-
-    func testParseRTTMSkipsOtherLines() {
-        XCTAssertEqual(DiarizationScoring.parseRTTM("# comment\nSPEAKER x 1 0.0\n\nSPEAKER x 1 1.0 1.0 <NA> <NA> A <NA> <NA>").count, 1)
-    }
-
     func testRelabeledIdenticalTurnsScoreZeroDER() {
-        let reference = DiarizationScoring.parseRTTM(rttm)
+        let reference = RTTM.parse(rttm)
         let hypothesis = reference.map { SpeakerTurn(speaker: "S" + $0.speaker, startMS: $0.startMS, endMS: $0.endMS) }
 
         let score = DiarizationScoring.score(reference: reference, hypothesis: hypothesis)

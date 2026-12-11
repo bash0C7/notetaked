@@ -109,7 +109,7 @@ struct Eval: AsyncParsableCommand {
         var rows: [DiarizeEvalRow] = []
         for path in files {
             let url = URL(fileURLWithPath: path)
-            let reference = DiarizationScoring.parseRTTM(
+            let reference = RTTM.parse(
                 try String(contentsOfFile: url.deletingPathExtension().path + ".rttm", encoding: .utf8))
             for variant in variants {
                 FileHandle.standardError.write(Data("eval: \(url.lastPathComponent) diarize \(variant.label)\n".utf8))

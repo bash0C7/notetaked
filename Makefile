@@ -54,7 +54,7 @@ register-login-item: install-app
 
 # The single verification gate: every target compiles warning-free, all tests pass,
 # the mac app builds, the iOS app (with the embedded watch app) compiles without signing,
-# and NotetakeEngine's tests pass on the iOS simulator.
+# and NotetakeEngine's and NotetakeCore's tests pass on the iOS simulator.
 verify:
 	mkdir -p $(LOGS)
 	swift build 2>&1 | tee $(LOGS)/verify-build.log; test $${PIPESTATUS[0]} -eq 0
@@ -71,6 +71,10 @@ verify:
 	  -derivedDataPath $(DERIVED_SIM) CODE_SIGNING_ALLOWED=NO 2>&1 | tee $(LOGS)/verify-ios-sim-test.log; test $${PIPESTATUS[0]} -eq 0
 	! grep -E $(DIAG) $(LOGS)/verify-ios-sim-test.log
 	! grep -E $(XCODEBUILD_ERROR) $(LOGS)/verify-ios-sim-test.log
+	xcodebuild test -project Apps/Notetake.xcodeproj -scheme NotetakeCoreTests -destination '$(IOS_SIM)' \
+	  -derivedDataPath $(DERIVED_SIM) CODE_SIGNING_ALLOWED=NO 2>&1 | tee $(LOGS)/verify-ios-sim-core-test.log; test $${PIPESTATUS[0]} -eq 0
+	! grep -E $(DIAG) $(LOGS)/verify-ios-sim-core-test.log
+	! grep -E $(XCODEBUILD_ERROR) $(LOGS)/verify-ios-sim-core-test.log
 	xcodebuild -project Apps/Notetake.xcodeproj -scheme NotetakeMobile -destination '$(IOS_SIM)' \
 	  -derivedDataPath $(DERIVED_SIM) CODE_SIGNING_ALLOWED=NO build 2>&1 | tee $(LOGS)/verify-ios-sim.log; test $${PIPESTATUS[0]} -eq 0
 	! grep -E $(DIAG) $(LOGS)/verify-ios-sim.log

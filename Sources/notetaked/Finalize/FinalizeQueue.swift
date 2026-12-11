@@ -252,8 +252,7 @@ actor FinalizeQueue {
 
             await setState(FinalizeStateEvent(prefix: prefix, phase: .running, run: run, detail: "合成 0%"))
             lastFusionPercent[prefix] = 0
-            var glossary = dependencies.glossary()
-            if !glossary.speakerNames.contains(info.owner) { glossary.speakerNames.append(info.owner) }
+            let glossary = dependencies.glossary().withSpeaker(info.owner)
             let outcomes = try await StageTwoFusion.run(
                 candidatesURL: candidatesURL, model: model, glossary: glossary,
                 only: Set(lines.map(\.utterance).filter { texts[$0] != nil }),

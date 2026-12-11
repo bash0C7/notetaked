@@ -1,12 +1,26 @@
 import XCTest
 
-@testable import NotetakeEngine
+@testable import NotetakeCore
 
 final class GlossaryTests: XCTestCase {
     func testAllListsTermsThenSpeakerNamesWithoutDuplicates() {
         let glossary = Glossary(terms: ["SwiftUI", "Kubernetes", "SwiftUI"], speakerNames: ["山田", "Kubernetes"])
 
         XCTAssertEqual(glossary.all, ["SwiftUI", "Kubernetes", "山田"])
+    }
+
+    func testWithSpeakerAppendsANameThatIsNotThereYet() {
+        let glossary = Glossary(terms: ["SwiftUI"], speakerNames: ["山田"])
+
+        XCTAssertEqual(glossary.withSpeaker("私").speakerNames, ["山田", "私"])
+        XCTAssertEqual(glossary.withSpeaker("私").terms, ["SwiftUI"])
+        XCTAssertEqual(glossary.speakerNames, ["山田"], "元の用語集は変えない")
+    }
+
+    func testWithSpeakerKeepsTheGlossaryWhenTheNameIsAlreadyThere() {
+        let glossary = Glossary(speakerNames: ["山田", "私"])
+
+        XCTAssertEqual(glossary.withSpeaker("私"), glossary)
     }
 
     func testSaveThenLoadRoundTrips() throws {

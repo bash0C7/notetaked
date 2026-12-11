@@ -50,8 +50,8 @@ final class MobileLivePipeline: Sendable {
         locale: Locale, mode: DualLiveTranscriber.Mode,
         direction: (@Sendable (Int64, Int64) async -> Direction?)?
     ) async throws -> LiveSessionPipeline {
-        let glossary = GlossarySources.load(
-            glossaryURL: GlossaryFile.defaultURL, owner: owner, outputDirectory: MobileRecordingStore.documentsDirectory()
+        let glossary = GlossaryBuilder.load(
+            glossaryURL: GlossaryStore.defaultURL, owner: owner, outputDirectory: MobileRecordingStore.documentsDirectory()
         ) { Diag.log("glossary: \($0)") }
         let transcriber = try await DualLiveTranscriber(locale: locale, glossary: glossary, mode: mode)
         let pipeline = try LiveSessionPipeline(

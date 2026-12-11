@@ -295,7 +295,7 @@ final class WatchRecordingIngestTests: XCTestCase {
         for index in 0...2 { expected += try WatchChunkAudio.samples(from: fixtureURL(index)) }
         XCTAssertEqual(try pcm(prefix).count, expected.count)
         // 小片2は、小片1が届くまで足されない（保留）。足された順は、番号順
-        let state = await rig.ingest.state(session: session)
+        let state = await rig.ingest.ingested(session: session)
         XCTAssertEqual(state?.assembly.orderedIndexes, [0, 1, 2])
         let ok = await waitForOutcomes(rig, ["t0", "t1", "t2"])
         XCTAssertTrue(ok)
@@ -337,7 +337,7 @@ final class WatchRecordingIngestTests: XCTestCase {
         await rig.ingest.ingest(try input(1, startAtMS: startMS + 2_300))
         var closings = await rig.closings.items
         XCTAssertTrue(closings.isEmpty, "2番までそろうまでは閉じない")
-        let mid = await rig.ingest.state(session: session)
+        let mid = await rig.ingest.ingested(session: session)
         XCTAssertFalse(mid?.isClosed ?? true)
 
         await rig.ingest.ingest(try input(2, startAtMS: startMS + 4_600))
@@ -347,7 +347,7 @@ final class WatchRecordingIngestTests: XCTestCase {
         XCTAssertEqual(closings.first?.prefix, prefix)
         XCTAssertEqual(closings.first?.reason, .complete)
         XCTAssertEqual(closings.first?.hadPipeline, true)
-        let state = await rig.ingest.state(session: session)
+        let state = await rig.ingest.ingested(session: session)
         XCTAssertTrue(state?.isClosed ?? false)
         // ライブの収録は閉じている（session_endとfinal.md）。L3はこの収録の生音声全体に対して、閉じた側が始める
         if case .sessionEnd = try records(prefix).last {} else { XCTFail("session_endが最後に無い") }
@@ -378,7 +378,7 @@ final class WatchRecordingIngestTests: XCTestCase {
         XCTAssertEqual(closings.map(\.reason), [.timedOut])
         // そろっている分（0と、保留していた2）だけで閉じる
         XCTAssertEqual(try pcm(prefix).count, try sampleCount(0) + sampleCount(2))
-        let state = await rig.ingest.state(session: session)
+        let state = await rig.ingest.ingested(session: session)
         XCTAssertEqual(state?.assembly.missingIndexes, [1])
         if case .sessionEnd = try records(prefix).last {} else { XCTFail("session_endが最後に無い") }
     }
@@ -398,7 +398,7 @@ final class WatchRecordingIngestTests: XCTestCase {
         XCTAssertEqual(try pcm(prefix).count, try sampleCount(0) + sampleCount(1))
         let appended = await rig.late.prefixes
         XCTAssertEqual(appended, [prefix], "その収録の確定し直しを頼む")
-        let state = await rig.ingest.state(session: session)
+        let state = await rig.ingest.ingested(session: session)
         XCTAssertEqual(state?.assembly.orderedIndexes, [0, 1])
         XCTAssertTrue(state?.isClosed ?? false)
         XCTAssertFalse(rig.logs.all.isEmpty)
@@ -564,6 +564,45 @@ final class WatchRecordingIngestTests: XCTestCase {
         XCTAssertEqual(rig.logs.all.filter { $0.contains("始められません") }.count, 1)
     }
 
+    // MARK: - 永続形式
+
+    func testARecordingBookWrittenBeforeTheRenameStillLoads() async throws {
+        // `WatchRecordingState`の時に書かれた形（keyはプロパティ名）。型名を変えても、端末に残った状態を読めること
+        let legacy = """
+            {"1700000000000": {"session": "1700000000000", "prefix": "20231115-071320", "device": "watch-1",
+             "deviceName": "Apple Watch", "owner": "私",
+             "assembly": {"received": [0, 1], "lastIndex": 1, "lastChunkAtMS": 1700000002300},
+             "rawCommit": {"samples": 32000, "metaBytes": 120}, "closedAtMS": 1700000003000, "closeReason": "complete"}}
+            """
+        try legacy.write(to: stateURL, atomically: true, encoding: .utf8)
+
+        let rig = makeRig()
+        let recording = await rig.ingest.ingested(session: "1700000000000")
+
+        XCTAssertEqual(recording?.prefix, "20231115-071320")
+        XCTAssertEqual(recording?.device, "watch-1")
+        XCTAssertEqual(recording?.owner, "私")
+        XCTAssertEqual(recording?.assembly.orderedIndexes, [0, 1])
+        XCTAssertEqual(recording?.rawCommit, RawAudioCheckpoint(samples: 32000, metaBytes: 120))
+        XCTAssertEqual(recording?.closedAtMS, 1_700_000_003_000)
+        XCTAssertEqual(recording?.closeReason, .complete)
+        XCTAssertEqual(recording?.isClosed, true)
+    }
+
+    func testTheRecordingBookIsWrittenWithTheSameKeysAsBefore() async throws {
+        let rig = makeRig()
+        await rig.ingest.ingest(try input(0, startAtMS: startMS))
+
+        let data = try Data(contentsOf: stateURL)
+        let book = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: [String: Any]])
+        let entry = try XCTUnwrap(book[session])
+        let keys = Set(entry.keys)
+
+        XCTAssertTrue(
+            keys.isSuperset(of: ["session", "prefix", "device", "deviceName", "owner", "assembly", "rawCommit"]), "\(keys)")
+        XCTAssertTrue(keys.isSubset(of: ["session", "prefix", "device", "deviceName", "owner", "assembly", "rawCommit", "closedAtMS", "closeReason"]), "\(keys)")
+    }
+
     // MARK: - 再起動
 
     func testARecordingThatSurvivesARestartKeepsItsPrefixAndAppendsToTheSameRawAudio() async throws {
@@ -578,7 +617,7 @@ final class WatchRecordingIngestTests: XCTestCase {
         await second.ingest.ingest(try input(1, startAtMS: startMS + 2_300))
 
         XCTAssertEqual(try pcm(prefix).count, try sampleCount(0) + sampleCount(1))
-        let state = await second.ingest.state(session: session)
+        let state = await second.ingest.ingested(session: session)
         XCTAssertEqual(state?.prefix, prefix)
         XCTAssertEqual(state?.assembly.orderedIndexes, [0, 1])
         let opened = await second.recognizers.openCount
