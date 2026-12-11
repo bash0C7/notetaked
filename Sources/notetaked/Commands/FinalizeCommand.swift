@@ -55,7 +55,7 @@ struct Finalize: AsyncParsableCommand {
         let engines = try await FinalizeEngines.system(
             locale: Locale(identifier: locale), glossary: Glossary(), mode: .dual,
             log: { FinalizeProgressReporter.write("finalize: \($0)") })
-        let result = try await FinalizeJob.run(
+        let result = try await FinalizeChildJob.run(
             sessionDirectory: sessionDirectory, run: runNumber, speakers: speakers, engines: engines,
             reporter: reporter)
         FinalizeProgressReporter.write(

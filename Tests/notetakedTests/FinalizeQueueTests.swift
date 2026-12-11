@@ -347,6 +347,43 @@ private func text(_ url: URL) throws -> String {
     #expect(try FinalizeAttempts.read(sessionDirectory: harness.sessionDirectory("p1")) == 0)
 }
 
+@Test func theAttemptIsCountedBeforeTheChildStartsSoAKillInTheMiddleOfARunIsCounted() async throws {
+    let harness = Harness()
+    defer { harness.cleanUp() }
+    try await harness.seedSession("p1")
+    let seen = Counter()
+    let queue = harness.queue(runChild: { prefix, run, _, _ in
+        // 子processが走っている間に、回数が既に1になっている
+        if (try? FinalizeAttempts.read(sessionDirectory: harness.sessionDirectory(prefix))) == 1 { _ = seen.next() }
+        try harness.writeResult(prefix: prefix, run: run)
+    })
+
+    await queue.enqueue(.init(prefix: "p1", speakers: nil))
+    await waitUntil { await queue.state(of: "p1")?.phase == .finalized }
+
+    #expect(seen.next() == 2, "走っている間の回数は1")
+    #expect(try FinalizeAttempts.read(sessionDirectory: harness.sessionDirectory("p1")) == 0, "成功で戻る")
+}
+
+@Test func aManualRefinalizeCountsTheAttemptsAgainFromZero() async throws {
+    let harness = Harness()
+    defer { harness.cleanUp() }
+    try await harness.seedSession("p1")
+    // 自動の再試行を使い切った（確定していない）収録
+    try FinalizeAttempts.write(4, sessionDirectory: harness.sessionDirectory("p1"))
+    let seen = Counter()
+    let queue = harness.queue(runChild: { prefix, run, _, _ in
+        if (try? FinalizeAttempts.read(sessionDirectory: harness.sessionDirectory(prefix))) == 1 { _ = seen.next() }
+        throw FinalizeProcessError.exited(status: 1, stderrTail: "x")
+    })
+
+    await queue.refinalize(prefix: "p1", speakers: nil)
+    await waitUntil { await queue.state(of: "p1")?.phase == .gaveUp }
+
+    #expect(seen.next() == 2, "手動の確定し直しの開始時の回数は、4でなく0から数えた1")
+    #expect(try FinalizeAttempts.read(sessionDirectory: harness.sessionDirectory("p1")) == 0, "手動の失敗は開始前（0）へ戻す")
+}
+
 private final class Counter: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0

@@ -758,6 +758,102 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         XCTAssertEqual(pruned, [], "取り込みの済んでいない結果がある間は、生音声を消さない")
     }
 
+    // MARK: - MacとiPhoneが共有する部品（一段目の取り込み・二段目）
+
+    private func sessionInfo(_ prefix: String) throws -> CaptureSessionInfo {
+        var info = try XCTUnwrap(
+            try JSONFile.read(
+                CaptureSessionInfo.self,
+                from: CaptureSessionPaths.sessionInfoURL(sessionDirectory: captureRoot.appendingPathComponent(prefix))))
+        info.outputDirectory = documents.path
+        return info
+    }
+
+    /// 一段目が`finalize.json`と`candidates.next.jsonl`まで書いた状態にする
+    private func writeFirstStageResult(prefix: String, run: Int) async throws {
+        let captureDirectory = captureRoot.appendingPathComponent(prefix)
+        let output = try await FinalizeRunner.run(
+            sessionDirectory: captureDirectory, run: run, speakers: nil, engines: fakeEngines(), progress: { _, _, _ in })
+        try CandidatesFile.write(output.candidates, to: SessionFiles.nextCandidatesURL(prefix: prefix, directory: documents))
+        try JSONFile.write(output.result, to: CaptureSessionPaths.finalizeResultURL(sessionDirectory: captureDirectory))
+    }
+
+    func testFirstStageCommitPromotesTheCandidatesImportsTheResultAndClearsTheAttemptCount() async throws {
+        let prefix = try await record()
+        let captureDirectory = captureRoot.appendingPathComponent(prefix)
+        try await writeFirstStageResult(prefix: prefix, run: 1)
+        try FinalizeAttempts.write(2, sessionDirectory: captureDirectory)
+
+        let outcome = try await FirstStageCommit.commit(
+            prefix: prefix, expectedRun: 1, info: try sessionInfo(prefix), sessionDirectory: captureDirectory,
+            archive: SessionArchive(), receivedAt: 1_000)
+
+        XCTAssertEqual(outcome.event.run, 1)
+        XCTAssertTrue(try text(prefix, "final.md").contains("一つ目"))
+        XCTAssertTrue(exists(prefix, "candidates.jsonl"))
+        XCTAssertFalse(exists(prefix, "candidates.next.jsonl"), "取り込みの前に候補が置き換わっている")
+        XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 0)
+    }
+
+    func testFirstStageCommitRefusesAResultOfAnotherRunAndLeavesTheCandidatesAndTheCountAlone() async throws {
+        let prefix = try await record()
+        let captureDirectory = captureRoot.appendingPathComponent(prefix)
+        try await writeFirstStageResult(prefix: prefix, run: 1)
+        try FinalizeAttempts.write(2, sessionDirectory: captureDirectory)
+
+        do {
+            _ = try await FirstStageCommit.commit(
+                prefix: prefix, expectedRun: 2, info: try sessionInfo(prefix), sessionDirectory: captureDirectory,
+                archive: SessionArchive(), receivedAt: 1_000)
+            XCTFail("回が合わない結果は取り込まない")
+        } catch let error as StandaloneFinalizerError {
+            XCTAssertEqual(error, .resultMismatch(expected: 2, actual: 1))
+        }
+
+        XCTAssertTrue(exists(prefix, "candidates.next.jsonl"))
+        XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 2)
+    }
+
+    func testStageTwoRunnerFusesTheRemainingLinesAndReportsTheRunAndTheRevisionCount() async throws {
+        let prefix = try await record()
+        let target = finalizer(fakeEngines())
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+        let started = RunLog()
+
+        let report = try await StageTwoRunner.run(
+            prefix: prefix, info: try sessionInfo(prefix), archive: SessionArchive(),
+            fusion: FusionService(model: { FakeFusionModel.echo() }), glossary: { Glossary() }, timeout: .seconds(10),
+            started: { started.add($0) }, progress: { _ in })
+
+        XCTAssertEqual(report, StageTwoRunner.Report(revisionCount: 2, run: 1))
+        XCTAssertEqual(started.all, [1])
+    }
+
+    func testStageTwoRunnerDoesNothingAndCallsNoCallbackWhenNoLineRemains() async throws {
+        let prefix = try await record()
+        let target = finalizer(fakeEngines(), model: FakeFusionModel.echo())
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+        try await target.fuse(prefix: prefix, progress: noProgress)
+        let started = RunLog()
+        let glossaryCalls = RunLog()
+
+        let report = try await StageTwoRunner.run(
+            prefix: prefix, info: try sessionInfo(prefix), archive: SessionArchive(),
+            fusion: FusionService(model: { FakeFusionModel.echo() }),
+            glossary: { glossaryCalls.add(0); return Glossary() }, timeout: .seconds(10),
+            started: { started.add($0) }, progress: { _ in })
+
+        XCTAssertNil(report)
+        XCTAssertTrue(started.all.isEmpty && glossaryCalls.all.isEmpty, "仕事が無い収録では用語集も読まない")
+    }
+
+    private final class RunLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [Int?] = []
+        func add(_ value: Int?) { lock.withLock { items.append(value) } }
+        var all: [Int?] { lock.withLock { items } }
+    }
+
     // MARK: - 話者の名前付け
 
     func testRenamingASpeakerRewritesTheSpeakersFileAndTheFinalMarkdown() async throws {

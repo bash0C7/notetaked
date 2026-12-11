@@ -85,60 +85,37 @@ public actor StandaloneFinalizer {
     ) async throws {
         if await configuration.isRecordingOpen(prefix) { throw StandaloneFinalizerError.recordingOpen(prefix) }
         let captureDirectory = directory(prefix)
-        let before = (try? FinalizeAttempts.read(sessionDirectory: captureDirectory)) ?? 0
-        if !importOnly { try? FinalizeAttempts.write(before + 1, sessionDirectory: captureDirectory) }
+        let attempt = FinalizeFailurePolicy.begin(
+            sessionDirectory: captureDirectory, kind: importOnly ? .importOnly : .full)
         do {
             try await runFirstStage(
                 prefix: prefix, speakers: speakers, importOnly: importOnly, captureDirectory: captureDirectory,
                 progress: progress)
-            clearRefinalizeRequest(captureDirectory: captureDirectory)
+            RefinalizeMarker.clear(captureDirectory: captureDirectory)
         } catch where CancellationJudge.isCancellation(error) {
             // 打ち切りは失敗でなく、確定し直しの依頼も残す（次に続きから行う）
-            if !importOnly { try? FinalizeAttempts.write(before, sessionDirectory: captureDirectory) }
+            FinalizeFailurePolicy.cancelled(attempt)
             throw CancellationError()
         } catch {
-            if manual {
-                if !importOnly { try? FinalizeAttempts.write(before, sessionDirectory: captureDirectory) }
-                // 失敗は利用者に伝わる。自動では繰り返さず、利用者が改めて確定し直す
-                clearRefinalizeRequest(captureDirectory: captureDirectory)
-            } else if importOnly {
-                noteFailure(captureDirectory: captureDirectory)
-            }
+            _ = FinalizeFailurePolicy.failed(attempt, manual: manual)
+            // 手動の失敗は利用者に伝わる。自動では繰り返さず、利用者が改めて確定し直す
+            if manual { RefinalizeMarker.clear(captureDirectory: captureDirectory) }
             throw error
         }
     }
 
     // MARK: - 確定し直しの依頼
 
-    /// 手動の確定し直しの依頼の印。依頼を受けた時に置き、確定が成功するか、利用者が取り消すか、失敗が伝わるまで残す。
-    /// 確定し直しの最中は、前の回の`finalize.json`と確定済みの記録が残り「一段目が済んだ」と区別できないので、
-    /// 途中で落ちた時に回復が続きを行い、7日の生音声の削除が当たらないよう、この印で見分ける
-    /// 利用者が頼んだ確定し直しなので、自動の再試行の回数（`finalize-attempts`）は0へ戻す。
-    /// 回復が上限を超えて印を外した収録は4以上のまま残り、戻さないと1回の失敗で即`gaveUp`になるため
+    /// 手動の確定し直しの依頼の印（`RefinalizeMarker`）を置く。
+    /// 利用者が頼んだ確定し直しなので、自動の再試行の回数は0へ戻す（`FinalizeFailurePolicy.manualRequested`。Macと同じ規則）
     public func requestRefinalize(prefix: String, speakers: Int?) throws {
-        FinalizeAttempts.clear(sessionDirectory: directory(prefix))
-        try JSONFile.write(RefinalizeRequest(speakers: speakers), to: refinalizeRequestURL(directory(prefix)))
+        FinalizeFailurePolicy.manualRequested(sessionDirectory: directory(prefix))
+        try RefinalizeMarker.write(speakers: speakers, captureDirectory: directory(prefix))
     }
 
     /// 利用者が確定し直しを取り消した。印を消す
     public func cancelRefinalize(prefix: String) {
-        clearRefinalizeRequest(captureDirectory: directory(prefix))
-    }
-
-    private struct RefinalizeRequest: Codable { var speakers: Int? }
-
-    private func refinalizeRequestURL(_ captureDirectory: URL) -> URL {
-        captureDirectory.appendingPathComponent("refinalize-pending.json")
-    }
-
-    private func clearRefinalizeRequest(captureDirectory: URL) {
-        try? FileManager.default.removeItem(at: refinalizeRequestURL(captureDirectory))
-    }
-
-    private func refinalizeRequest(captureDirectory: URL) -> RefinalizeRequest? {
-        guard let data = try? Data(contentsOf: refinalizeRequestURL(captureDirectory)) else { return nil }
-        // 読めない印は「人数を指定しない確定し直し」として扱う（印があること自体が依頼）
-        return (try? JSONDecoder().decode(RefinalizeRequest.self, from: data)) ?? RefinalizeRequest(speakers: nil)
+        RefinalizeMarker.clear(captureDirectory: directory(prefix))
     }
 
     private func runFirstStage(
@@ -176,19 +153,9 @@ public actor StandaloneFinalizer {
                 result.candidates, to: SessionFiles.nextCandidatesURL(prefix: prefix, directory: output))
             try JSONFile.write(result.result, to: resultURL)
         }
-        guard let result = try JSONFile.read(FinalizeResult.self, from: resultURL), result.run == run else {
-            throw StandaloneFinalizerError.resultMismatch(
-                expected: run, actual: try JSONFile.read(FinalizeResult.self, from: resultURL)?.run)
-        }
-        // 取り込みより前に候補を置き換える。取り込みの後に落ちると、置き換えが誰にも再開されないため
-        try CandidatesFile.promote(
-            from: SessionFiles.nextCandidatesURL(prefix: prefix, directory: output),
-            to: SessionFiles.candidatesURL(prefix: prefix, directory: output))
-        var importInfo = info
-        importInfo.outputDirectory = output.path
-        _ = try await archive.importFinalize(
-            result: result, info: importInfo, prefix: prefix, receivedAt: Self.ms(configuration.now()))
-        FinalizeAttempts.clear(sessionDirectory: captureDirectory)
+        _ = try await FirstStageCommit.commit(
+            prefix: prefix, expectedRun: run, info: info, sessionDirectory: captureDirectory, archive: archive,
+            receivedAt: Self.ms(configuration.now()))
         progress(FinalizeUpdate(stage: .recognition, fraction: 1, detail: "文字起こしと話者分離 100%"))
     }
 
@@ -202,30 +169,17 @@ public actor StandaloneFinalizer {
     public func fuse(prefix: String, progress: @escaping @Sendable (FinalizeUpdate) -> Void) async throws -> Int {
         if await configuration.isRecordingOpen(prefix) { throw StandaloneFinalizerError.recordingOpen(prefix) }
         let info = try readInfo(prefix: prefix)
-        let output = configuration.outputDirectory
-        let records = try await archive.readRecords(prefix: prefix, in: output)
-        let candidatesURL = SessionFiles.candidatesURL(prefix: prefix, directory: output)
-        let lines = try CandidatesFile.read(from: candidatesURL)
-        // modelが無い間は、`.kept(.unavailable)`の行を数えない（あるなら合成し直す）
-        let remaining = StageTwoPlan.remaining(
-            records: records, lines: lines, retryUnavailable: await configuration.fusion.modelAvailable())
-        guard !remaining.isEmpty else { return 0 }
-        let texts = StageTwoPlan.finalTexts(records: records)
-        progress(FinalizeUpdate(stage: .fusion, fraction: 0, detail: "合成 0%"))
-        let outcomes = try await StageTwoFusion.run(
-            candidatesURL: candidatesURL, fusion: configuration.fusion, glossary: configuration.glossary(info.owner),
-            only: Set(lines.map(\.utterance).filter { texts[$0] != nil }),
-            startTimes: StageTwoPlan.finalStarts(records: records), timeout: configuration.fusionTimeout
-        ) { fraction in
-            progress(
-                FinalizeUpdate(stage: .fusion, fraction: fraction, detail: "合成 \(Int((fraction * 100).rounded(.down)))%"))
-        }
-        let revisions = remaining.compactMap { line in
-            outcomes[line.utterance]?.revisionRecord(
-                segment: line.utterance, l1Text: texts[line.utterance] ?? line.primary.text, layer: .L3)
-        }
-        try await archive.applyRevisions(revisions, prefix: prefix, in: output)
-        return revisions.count
+        let configuration = configuration
+        let report = try await StageTwoRunner.run(
+            prefix: prefix, info: info, archive: archive, fusion: configuration.fusion,
+            glossary: { configuration.glossary(info.owner) }, timeout: configuration.fusionTimeout,
+            started: { _ in progress(FinalizeUpdate(stage: .fusion, fraction: 0, detail: "合成 0%")) },
+            progress: { fraction in
+                progress(
+                    FinalizeUpdate(
+                        stage: .fusion, fraction: fraction, detail: "合成 \(Int((fraction * 100).rounded(.down)))%"))
+            })
+        return report?.revisionCount ?? 0
     }
 
     // MARK: - 回復
@@ -241,7 +195,7 @@ public actor StandaloneFinalizer {
         var refinalizations: [Refinalization] = []
         for fact in scan.facts.sorted(by: { $0.prefix < $1.prefix }) where fact.prefix != recordingPrefix {
             let captureDirectory = directory(fact.prefix)
-            guard let request = refinalizeRequest(captureDirectory: captureDirectory) else { continue }
+            guard let request = RefinalizeMarker.read(captureDirectory: captureDirectory) else { continue }
             let covered = actions.contains {
                 switch $0 {
                 case .finalize(let prefix), .importResult(let prefix, _): return prefix == fact.prefix
@@ -250,10 +204,10 @@ public actor StandaloneFinalizer {
             }
             if covered { continue }
             if !Self.hasRawAudio(prefix: fact.prefix, captureRoot: configuration.captureRoot) {
-                clearRefinalizeRequest(captureDirectory: captureDirectory)
+                RefinalizeMarker.clear(captureDirectory: captureDirectory)
             } else if FinalizeRetryPolicy.isGivenUp(failureCount: fact.failureCount) {
                 // 確定し直しの途中で落ち続けた。繰り返さないよう依頼を外し、外したことを伝える
-                clearRefinalizeRequest(captureDirectory: captureDirectory)
+                RefinalizeMarker.clear(captureDirectory: captureDirectory)
                 gaveUp.append(fact.prefix)
             } else {
                 refinalizations.append(Refinalization(prefix: fact.prefix, speakers: request.speakers))
@@ -279,31 +233,23 @@ public actor StandaloneFinalizer {
         recordingPrefix: String? = nil, log: @Sendable (String) -> Void = { _ in }
     ) -> [String] {
         let scan = FinalizeRecovery.scan(captureRoot: configuration.captureRoot, outputDirectory: configuration.outputDirectory)
-        let limit = TimeInterval(RawAudioRetention.days) * 86_400
+        let plan = RawAudioPruner.plan(
+            facts: scan.facts, recordingPrefix: recordingPrefix, now: configuration.now()
+        ) { RawAudioPruner.inspect(captureDirectory: directory($0)) }
         var pruned: [String] = []
-        for fact in scan.facts where fact.prefix != recordingPrefix {
-            guard let finalized = fact.latestFinalizedRun, (fact.resultRun ?? 0) <= finalized else { continue }
-            let captureDirectory = directory(fact.prefix)
-            // 確定し直しの依頼が残っている（途中で落ちた）収録は、これから使うので消さない
-            guard refinalizeRequest(captureDirectory: captureDirectory) == nil else { continue }
-            let rawFiles = Self.rawAudioFiles(in: captureDirectory)
-            guard !rawFiles.isEmpty else { continue }
-            let finishedAt =
-                Self.modified(CaptureSessionPaths.finalizeResultURL(sessionDirectory: captureDirectory))
-                ?? rawFiles.compactMap(Self.modified).max()
-            guard let finishedAt, configuration.now().timeIntervalSince(finishedAt) > limit else { continue }
+        for item in plan {
             var failed = false
-            for url in rawFiles + [CaptureSessionPaths.finalizeResultURL(sessionDirectory: captureDirectory)] {
+            for url in item.files {
                 do {
                     try FileManager.default.removeItem(at: url)
                 } catch CocoaError.fileNoSuchFile {
                     continue
                 } catch {
                     failed = true
-                    log("\(fact.prefix): 生音声を消せません（\(url.lastPathComponent)）: \(error)")
+                    log("\(item.prefix): 生音声を消せません（\(url.lastPathComponent)）: \(error)")
                 }
             }
-            if !failed { pruned.append(fact.prefix) }
+            if !failed { pruned.append(item.prefix) }
         }
         return pruned
     }
@@ -349,11 +295,6 @@ public actor StandaloneFinalizer {
         return info
     }
 
-    private func noteFailure(captureDirectory: URL) {
-        let failures = ((try? FinalizeAttempts.read(sessionDirectory: captureDirectory)) ?? 0) + 1
-        try? FinalizeAttempts.write(failures, sessionDirectory: captureDirectory)
-    }
-
     private func noticesURL(_ captureDirectory: URL) -> URL {
         captureDirectory.appendingPathComponent("finalize-notice.txt")
     }
@@ -376,16 +317,6 @@ public actor StandaloneFinalizer {
     private static func rawPCMFiles(in captureDirectory: URL) -> [URL] {
         [Source.mic, .system].map { CaptureSessionPaths.pcmURL(sessionDirectory: captureDirectory, source: $0) }
             .filter { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
-    private static func rawAudioFiles(in captureDirectory: URL) -> [URL] {
-        rawPCMFiles(in: captureDirectory)
-            + [Source.mic, .system].map { CaptureSessionPaths.metaURL(sessionDirectory: captureDirectory, source: $0) }
-            .filter { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
-    private static func modified(_ url: URL) -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 
     private static func ms(_ date: Date) -> Int64 {

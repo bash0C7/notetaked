@@ -11,18 +11,6 @@ import UIKit
 @MainActor
 @Observable
 final class MobileFinalizer {
-    /// 確定の仕事1件。`fuseOnly`は一段目が済んでいて二段目だけが残っている（回復）
-    struct Job: Equatable, Sendable {
-        typealias Kind = FinalizeJobKind
-
-        var prefix: String
-        var kind: Kind
-        /// 話者の人数の目標。人数を指定した確定し直しだけが持つ
-        var speakers: Int?
-        /// 手動の確定し直し。失敗しても自動の再試行の回数に数えない
-        var manual = false
-    }
-
     /// 収録ごとの確定の状態（Macの`FinalizeStateEvent`と同じ型。`running`の`detail`が進み具合の文）
     private(set) var states: [String: FinalizeStateEvent] = [:]
     /// 収録ごとの全体の進み具合（0...1。一段目と二段目をまとめた割合）
@@ -40,14 +28,10 @@ final class MobileFinalizer {
     private let documents: URL
     /// 確定し直しの依頼の印を書いている間（順番待ちへ入る前）の収録
     private var requesting: Set<String> = []
-    private var queue: [Job] = []
-    private var running: Job?
-    /// 収録が開いていて見送った仕事。閉じた後に`retryDeferred`が積み直す
-    private var deferred = DeferredJobs<Job>()
+    /// 順番待ちの規則（重複排除・手動の優先・中断の先頭戻し・見送り）はMacと同じCoreの`FinalizeJobQueue`
+    private var queue = FinalizeJobQueue()
     private let isRecordingOpen: @Sendable (String) async -> Bool
     private var worker: Task<Void, Never>?
-    /// 前面を離れて継続が打ち切られた後、前面に戻るまで新しい仕事を始めない
-    private var suspended = false
     private var hadFailure = false
     private let continued = ContinuedProcessingBridge()
 
@@ -84,12 +68,12 @@ final class MobileFinalizer {
 
     /// 順番待ちか実行中。確定し直し・整形・名前付けを出さない判断に使う
     func isBusy(_ prefix: String) -> Bool {
-        running?.prefix == prefix || queue.contains { $0.prefix == prefix } || requesting.contains(prefix)
+        queue.isBusy(prefix: prefix) || requesting.contains(prefix)
     }
 
     /// 順番待ちにいて、まだ始まっていない手動の確定し直し（取り消せる）
     func isQueuedRefinalize(_ prefix: String) -> Bool {
-        queue.contains { $0.prefix == prefix && $0.manual }
+        queue.isQueuedManual(prefix: prefix)
     }
 
     /// 一覧と詳細に出す、確定の状態の文
@@ -114,23 +98,25 @@ final class MobileFinalizer {
 
     /// 収録の停止・区切りの後に呼ぶ。合成の残りを待ち終えた収録を、一段目から確定する
     func enqueue(prefix: String) {
-        deferred.discard(prefix: prefix)
-        add(Job(prefix: prefix, kind: .full))
+        queue.discardDeferred(prefix: prefix)
+        add(FinalizeJob(prefix: prefix))
     }
 
     /// 収録が閉じた（マイクの停止・区切り、Watchの収録の終わり）後に呼ぶ。開いていて見送った仕事のうち、
     /// もう開いていない収録のものを順番待ちへ積み直す（`enqueue`の仕事が見送られた場合の二重の守り）
     func retryDeferred() {
-        let prefixes = deferred.prefixes
+        let prefixes = queue.deferredPrefixes
         guard !prefixes.isEmpty else { return }
         Task { @MainActor [self] in
             var open: Set<String> = []
             for prefix in prefixes where await isRecordingOpen(prefix) { open.insert(prefix) }
-            for job in deferred.release(isOpen: { open.contains($0) }) { add(job) }
+            for job in queue.releaseDeferred(isOpen: { open.contains($0) }) { add(job) }
         }
     }
 
-    /// 人数を指定した（nilなら指定しない）確定し直し。生音声が残っている収録でだけ行う。
+    /// 人数を指定した（nilなら指定しない）確定し直し。
+    /// 手動の仕事は`FinalizeJobQueue`が、実行中の二段目を待たせずに積む規則を持つが、ここは`isBusy`で順番待ちか実行中の
+    /// 収録を先に弾くので、実行中の二段目へ手動が重なることは無い（Macは重ねて、二段目を取り消す）。生音声が残っている収録でだけ行う。
     /// 順番待ちへ入れる前に依頼の印を置く（途中で落ちても、次の起動が続きから行い、7日の削除に当たらないように）
     func refinalize(prefix: String, speakers: Int?) {
         guard StandaloneFinalizer.hasRawAudio(prefix: prefix, captureRoot: MobileRecordingStore.captureRoot()) else {
@@ -148,14 +134,14 @@ final class MobileFinalizer {
                 Diag.log("finalize: \(prefix)の確定し直しの依頼を記録できません: \(error)")
             }
             requesting.remove(prefix)
-            add(Job(prefix: prefix, kind: .full, speakers: speakers, manual: true))
+            add(FinalizeJob(prefix: prefix, speakers: speakers, manual: true))
         }
     }
 
     /// まだ始まっていない確定し直しを取り消す。依頼の印も消す
     func cancelRefinalize(prefix: String) {
         guard isQueuedRefinalize(prefix) else { return }
-        queue.removeAll { $0.prefix == prefix && $0.manual }
+        queue.removeQueuedManual(prefix: prefix)
         states[prefix] = nil
         Task { @MainActor [self] in
             await engine.cancelRefinalize(prefix: prefix)
@@ -182,13 +168,13 @@ final class MobileFinalizer {
             }
             // 確定し直しの途中で落ちた収録は、依頼の人数のまま続きから行う
             for request in recovery.refinalizations {
-                add(Job(prefix: request.prefix, kind: .full, speakers: request.speakers, manual: true))
+                add(FinalizeJob(prefix: request.prefix, speakers: request.speakers, manual: true))
             }
             for action in recovery.actions {
                 switch action {
-                case .finalize(let prefix): add(Job(prefix: prefix, kind: .full))
-                case .importResult(let prefix, _): add(Job(prefix: prefix, kind: .importOnly))
-                case .fuse(let prefix): add(Job(prefix: prefix, kind: .fuseOnly))
+                case .finalize(let prefix): add(FinalizeJob(prefix: prefix))
+                case .importResult(let prefix, _): add(FinalizeJob(prefix: prefix, kind: .importOnly))
+                case .fuse(let prefix): add(FinalizeJob(prefix: prefix, kind: .fuseOnly))
                 case .render(let prefix):
                     do {
                         try await engine.repair(prefix: prefix)
@@ -206,17 +192,16 @@ final class MobileFinalizer {
     /// 動いている仕事に継続の要求がまだ無ければ付ける（停止直後や起動時の回復は、前面になる前に始まりうるため）
     func didBecomeActive() {
         retryDeferred()
-        if suspended {
-            suspended = false
+        if queue.isSuspended {
+            queue.resume()
             startWorkerIfNeeded()
         } else if worker != nil {
             continued.begin(summary: "文字起こしの確定")
         }
     }
 
-    private func add(_ job: Job) {
-        guard running?.prefix != job.prefix, !queue.contains(where: { $0.prefix == job.prefix }) else { return }
-        queue.append(job)
+    private func add(_ job: FinalizeJob) {
+        guard queue.enqueue(job) == .accepted else { return }
         messages[job.prefix] = nil
         if worker != nil { continued.begin(summary: "文字起こしの確定") }
         states[job.prefix] = FinalizeStateEvent(prefix: job.prefix, phase: .waiting)
@@ -226,47 +211,28 @@ final class MobileFinalizer {
     // MARK: - 実行
 
     private func startWorkerIfNeeded() {
-        guard worker == nil, !suspended, !queue.isEmpty else { return }
+        guard worker == nil, !queue.isSuspended, !queue.isEmpty else { return }
         hadFailure = false
         continued.begin(summary: "文字起こしの確定")
         worker = Task { @MainActor [weak self] in await self?.drain() }
     }
 
     private func drain() async {
-        while !suspended, !queue.isEmpty {
-            let job = queue.removeFirst()
-            running = job
+        while let job = queue.startNext() {
             let outcome = await process(job)
-            running = nil
-            switch outcome {
-            case .completed: break
-            case .failed: hadFailure = true
-            case .interrupted(let resume): queue.insert(resume, at: 0)
-            case .skipped(let held): deferred.hold(held, prefix: held.prefix)
-            }
+            queue.finish(outcome)
+            if outcome == .failed { hadFailure = true }
             revision += 1
         }
         worker = nil
-        continued.end(success: !hadFailure && !suspended)
+        continued.end(success: !hadFailure && !queue.isSuspended)
     }
 
-    private enum Outcome {
-        case completed
-        case failed
-        /// 継続が打ち切られた。順番待ちの先頭へ戻す仕事（一段目が済んでいれば二段目だけ）
-        case interrupted(Job)
-        /// 収録がまだ開いていて確定を見送った。閉じた時に通常の経路で順番待ちへ入る
-        case skipped(Job)
-    }
-
-    /// 一段目の割合の上限。二段目が残っているかは一段目が済むまで分からないので、全体の6割を一段目に割り当てる
-    private static let firstStageShare = 0.6
-
-    private func process(_ job: Job) async -> Outcome {
+    private func process(_ job: FinalizeJob) async -> FinalizeJobOutcome {
         let prefix = job.prefix
         var firstStageDone = job.kind == .fuseOnly
         states[prefix] = FinalizeStateEvent(prefix: prefix, phase: .running, detail: "準備中")
-        progress[prefix] = job.kind == .fuseOnly ? Self.firstStageShare : 0
+        progress[prefix] = FinalizeOverallProgress.start(of: job.kind)
         do {
             if job.kind != .fuseOnly {
                 try await engine.finalize(
@@ -281,58 +247,42 @@ final class MobileFinalizer {
                 Task { @MainActor in self?.note(update, job: job) }
             }
             progress[prefix] = 1
-            states[prefix] = FinalizeStateEvent(prefix: prefix, phase: .finalized)
-            continued.update(fraction: overallFraction(for: job), subtitle: "完了")
+            states[prefix] = FinalizeOutcomePolicy.completed(prefix: prefix)
+            continued.update(fraction: progress[prefix] ?? 0, subtitle: "完了")
             return .completed
         } catch let error as StandaloneFinalizerError where error == .recordingOpen(prefix) {
             Diag.log("finalize: \(prefix): 収録が開いているため見送ります（閉じた時に確定します）")
-            states[prefix] = nil
+            states[prefix] = FinalizeOutcomePolicy.skipped().state
             progress[prefix] = nil
             return .skipped(job)
         } catch where CancellationJudge.isCancellation(error) {
-            states[prefix] = FinalizeStateEvent(prefix: prefix, phase: .waiting)
-            messages[prefix] = "確定を中断しました。アプリを開くと続きから行います"
-            var resume = job
-            resume.kind = job.kind.afterInterruption(firstStageDone: firstStageDone)
-            // 二段目だけになった仕事は、人数の指定も手動の扱いも使わない（一段目の失敗の数え方にだけ効く）
-            if resume.kind == .fuseOnly {
-                resume.speakers = nil
-                resume.manual = false
-            }
-            return .interrupted(resume)
+            let display = FinalizeOutcomePolicy.interrupted(prefix: prefix)
+            states[prefix] = display.state
+            messages[prefix] = display.message
+            return .interrupted(resume: job.afterInterruption(firstStageDone: firstStageDone))
         } catch {
             Diag.log("finalize: \(prefix): \(error)")
-            if firstStageDone {
-                states[prefix] = FinalizeStateEvent(prefix: prefix, phase: .finalized)
-                messages[prefix] = "合成に失敗しました。確定済みの文のまま残し、次の起動で続きから合成します"
-            } else {
-                states[prefix] = FinalizeStateEvent(prefix: prefix, phase: .failed, detail: "\(error)")
-            }
+            let display = FinalizeOutcomePolicy.failed(prefix: prefix, firstStageDone: firstStageDone, error: "\(error)")
+            states[prefix] = display.state
+            messages[prefix] = display.message
             return .failed
         }
     }
 
-    private func note(_ update: FinalizeUpdate, job: Job) {
+    private func note(_ update: FinalizeUpdate, job: FinalizeJob) {
         // 終わった仕事の遅れた通知で、次の仕事の表示を上書きしない
-        guard running == job else { return }
-        let share = Self.firstStageShare
-        let overall: Double
-        switch update.stage {
-        case .recognition: overall = update.fraction * (job.kind == .fuseOnly ? 0 : share)
-        case .fusion: overall = share + update.fraction * (1 - share)
-        }
+        guard queue.running == job else { return }
+        let overall = FinalizeOverallProgress.fraction(of: update, kind: job.kind)
         progress[job.prefix] = max(progress[job.prefix] ?? 0, overall)
-        let label = update.stage == .recognition ? "一段目 \(update.detail)" : "二段目 \(update.detail)"
+        let label = FinalizeOverallProgress.label(of: update)
         states[job.prefix] = FinalizeStateEvent(prefix: job.prefix, phase: .running, detail: label)
         continued.update(fraction: progress[job.prefix] ?? overall, subtitle: label)
     }
 
-    private func overallFraction(for job: Job) -> Double { progress[job.prefix] ?? 0 }
-
     /// 継続が打ち切られた（時間切れ・資源不足）。進めている仕事を取り消して、前面に戻るまで新しい仕事を始めない。
     /// 取り消した仕事は順番待ちの先頭へ戻り、一段目なら最初から、一段目が済んでいれば二段目だけを`candidates.jsonl`の続きから行う
     fileprivate func continuedProcessingExpired() {
-        suspended = true
+        queue.suspend()
         worker?.cancel()
     }
 
@@ -499,10 +449,3 @@ private final class UncheckedTaskBox: @unchecked Sendable {
     init(_ task: BGTask) { self.task = task }
 }
 
-extension RecoveryAction {
-    var prefix: String {
-        switch self {
-        case .finalize(let prefix), .importResult(let prefix, _), .render(let prefix), .fuse(let prefix): return prefix
-        }
-    }
-}

@@ -55,7 +55,7 @@ private func engines(phrases: [String]) -> FinalizeEngines {
     let fixture = try Fixture()
     defer { fixture.cleanUp() }
 
-    let result = try await FinalizeJob.run(
+    let result = try await FinalizeChildJob.run(
         sessionDirectory: fixture.sessionDirectory, run: 1, speakers: nil, engines: engines(phrases: ["一つ目", "二つ目"]),
         reporter: FinalizeProgressReporter())
 
@@ -71,7 +71,7 @@ private func engines(phrases: [String]) -> FinalizeEngines {
 @Test func theImportedFinalIsWrittenWithoutFusionAndCountsAsTheFirstStage() async throws {
     let fixture = try Fixture()
     defer { fixture.cleanUp() }
-    let result = try await FinalizeJob.run(
+    let result = try await FinalizeChildJob.run(
         sessionDirectory: fixture.sessionDirectory, run: 1, speakers: nil, engines: engines(phrases: ["一つ目", "二つ目"]),
         reporter: FinalizeProgressReporter())
     let archive = SessionArchive(timeZone: TimeZone(identifier: "UTC")!)
@@ -88,7 +88,7 @@ private func engines(phrases: [String]) -> FinalizeEngines {
 @Test func silentAudioEndsStageOneWithAnEmptyFinal() async throws {
     let fixture = try Fixture()
     defer { fixture.cleanUp() }
-    let result = try await FinalizeJob.run(
+    let result = try await FinalizeChildJob.run(
         sessionDirectory: fixture.sessionDirectory, run: 1, speakers: nil, engines: engines(phrases: []),
         reporter: FinalizeProgressReporter())
     let archive = SessionArchive(timeZone: TimeZone(identifier: "UTC")!)
@@ -106,7 +106,7 @@ private func engines(phrases: [String]) -> FinalizeEngines {
     let fixture = try Fixture(withSessionInfo: false)
     defer { fixture.cleanUp() }
 
-    _ = try await FinalizeJob.run(
+    _ = try await FinalizeChildJob.run(
         sessionDirectory: fixture.sessionDirectory, run: 1, speakers: nil, engines: engines(phrases: ["一つ目"]),
         reporter: FinalizeProgressReporter())
 
@@ -125,7 +125,7 @@ private func engines(phrases: [String]) -> FinalizeEngines {
     let current = SessionFiles.candidatesURL(prefix: fixture.prefix, directory: fixture.output)
     try CandidatesFile.write(previous, to: current)
 
-    _ = try await FinalizeJob.run(
+    _ = try await FinalizeChildJob.run(
         sessionDirectory: fixture.sessionDirectory, run: 2, speakers: nil, engines: engines(phrases: ["今回"]),
         reporter: FinalizeProgressReporter())
 

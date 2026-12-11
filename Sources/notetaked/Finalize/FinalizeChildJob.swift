@@ -6,7 +6,7 @@ import NotetakeEngine
 /// 2系統の候補を`<prefix>.candidates.next.jsonl`へ、確定版の発話を`finalize.json`へ書く（親の`FinalizeQueue`が、
 /// 取り込みの前に`next`で`<prefix>.candidates.jsonl`を置き換える。確定し直しが落ちても前回の候補を失わないため）。
 /// 候補を先に書く: 先に`finalize.json`があると、取り込みの後に候補が無く、二段目が合成する行を持てない
-enum FinalizeJob {
+enum FinalizeChildJob {
     static func run(
         sessionDirectory: URL, run: Int, speakers: Int?, engines: FinalizeEngines, reporter: FinalizeProgressReporter
     ) async throws -> FinalizeResult {

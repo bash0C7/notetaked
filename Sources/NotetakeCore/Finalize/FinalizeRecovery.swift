@@ -49,6 +49,14 @@ public enum RecoveryAction: Equatable, Sendable {
     case fuse(prefix: String)
 }
 
+extension RecoveryAction {
+    public var prefix: String {
+        switch self {
+        case .finalize(let prefix), .importResult(let prefix, _), .render(let prefix), .fuse(let prefix): return prefix
+        }
+    }
+}
+
 public enum FinalizeRecovery {
     /// 収録中でなく、まだ確定していない収録を、古い順に返す。
     /// 自動の再試行を使い切った収録と、`session.json`や`timed.jsonl`の無い収録は入れない。
