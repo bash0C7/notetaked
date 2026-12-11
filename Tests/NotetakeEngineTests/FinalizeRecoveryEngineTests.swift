@@ -80,12 +80,13 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
     private func finalizer(
         engines: @escaping @Sendable (CaptureSessionInfo, Glossary, @escaping @Sendable (String) -> Void) async throws -> FinalizeEngines,
         model: (any FusionModel)? = nil, now: @escaping @Sendable () -> Date = { Date() },
-        glossary: @escaping @Sendable (String) -> Glossary = { GlossarySources.assemble(base: Glossary(), owner: $0, pastSpeakerNames: []) }
+        glossary: @escaping @Sendable (String) -> Glossary = { GlossarySources.assemble(base: Glossary(), owner: $0, pastSpeakerNames: []) },
+        isRecordingOpen: @escaping @Sendable (String) async -> Bool = { _ in false }
     ) -> StandaloneFinalizer {
         StandaloneFinalizer(
             configuration: .init(
                 captureRoot: captureRoot, outputDirectory: documents, engines: engines, fusionModel: { model },
-                glossary: glossary, now: now))
+                glossary: glossary, now: now, isRecordingOpen: isRecordingOpen))
     }
 
     private func finalizer(
@@ -276,6 +277,120 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         recovery = await failing.recovery(recordingPrefix: nil)
         XCTAssertEqual(recovery.actions, [])
         XCTAssertEqual(recovery.gaveUp, [prefix])
+    }
+
+    /// 取り消されるまで待ち、取り消しを`CancellationError`ではなく自分のerror型で返す偽のengine
+    /// （SpeechAnalyzerやCoreMLが、取り消しを自分のerrorで返す振る舞い）
+    private func cancelledInItsOwnWay(_ stall: Stall) -> FinalizeEngines {
+        FinalizeEngines(
+            transcribe: { _, _ in
+                await stall.enter()
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch {
+                    throw URLError(.cancelled)
+                }
+                return []
+            },
+            diarize: { _, _, _ in OfflineSpeakerDiarization.Output(turns: [], centroids: [:]) })
+    }
+
+    func testAnErrorThrownInACancelledContextIsACancellationNotAFailure() async throws {
+        let prefix = try await record()
+        let captureDirectory = captureRoot.appendingPathComponent(prefix)
+        let stall = Stall()
+        let target = finalizer(cancelledInItsOwnWay(stall))
+        let task = Task { try await target.finalize(prefix: prefix, speakers: nil, progress: { _ in }) }
+        await stall.waitEntered()
+
+        task.cancel()
+        let result = await task.result
+
+        guard case .failure(let error) = result else { return XCTFail("取り消された確定は成功にならない") }
+        XCTAssertTrue(error is CancellationError, "別の型のerrorでも、取り消しとして伝える: \(error)")
+        XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 0, "取り消しは失敗に数えない")
+    }
+
+    func testADiarizerErrorThrownInACancelledContextDoesNotDegrade() async throws {
+        let notices = NoticeLog()
+        let stall = Stall()
+        let engines = FinalizeEngines(
+            transcribe: { _, _ in [] },
+            diarize: { _, _, _ in
+                await stall.enter()
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch {
+                    throw URLError(.cancelled)
+                }
+                return OfflineSpeakerDiarization.Output(turns: [], centroids: [:])
+            })
+        let kept = try await engines.withoutDiarizerFallback(owner: "私", prepare: {}, notice: { notices.add($0) })
+        let source = try MappedPCMSampleSource(url: try silence())
+        let task = Task { try await kept.diarize(source, nil) { _ in } }
+        await stall.waitEntered()
+
+        task.cancel()
+        let result = await task.result
+
+        if case .success = result { XCTFail("取り消された話者分離は、全員ownerの結果として成功にならない") }
+        XCTAssertEqual(notices.all, [], "縮退の通知を出さない")
+    }
+
+    // MARK: - 開いている収録
+
+    func testAStillOpenRecordingIsNeitherFinalizedNorFusedAndDoesNotCountAnAttempt() async throws {
+        let prefix = try await record()
+        let captureDirectory = captureRoot.appendingPathComponent(prefix)
+        let spy = Spy()
+        let target = finalizer(
+            engines: { _, _, _ in fakeEngines(spy: spy) }, model: FakeFusionModel.echo(), isRecordingOpen: { $0 == prefix })
+        let before = try text(prefix, "timed.jsonl")
+
+        for importOnly in [false, true] {
+            do {
+                try await target.finalize(prefix: prefix, speakers: nil, importOnly: importOnly, progress: noProgress)
+                XCTFail("開いている収録は確定しない")
+            } catch let error as StandaloneFinalizerError {
+                XCTAssertEqual(error, .recordingOpen(prefix))
+            }
+        }
+        do {
+            try await target.fuse(prefix: prefix, progress: noProgress)
+            XCTFail("開いている収録は合成しない")
+        } catch let error as StandaloneFinalizerError {
+            XCTAssertEqual(error, .recordingOpen(prefix))
+        }
+
+        XCTAssertEqual(try text(prefix, "timed.jsonl"), before, "ライブの書き手が書き続けるtimed.jsonlに触れない")
+        XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 0)
+        let diarizeCalls = await spy.diarizeCalls
+        XCTAssertEqual(diarizeCalls, 0)
+    }
+
+    func testARecordingThatClosedAfterTheScanIsFinalizedNormally() async throws {
+        let prefix = try await record()
+        let open = OpenFlag(true)
+        let target = finalizer(engines: { _, _, _ in fakeEngines() }, isRecordingOpen: { _ in open.value })
+
+        do {
+            try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+            XCTFail("開いている間は見送る")
+        } catch is StandaloneFinalizerError {}
+        open.value = false
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+
+        XCTAssertTrue(try text(prefix, "final.md").contains("一つ目"), "閉じた後は通常どおり確定する")
+    }
+
+    private final class OpenFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Bool
+        init(_ value: Bool) { stored = value }
+        var value: Bool {
+            get { lock.withLock { stored } }
+            set { lock.withLock { stored = newValue } }
+        }
     }
 
     // MARK: - 落ちた時の数え上げ（jetsam）
@@ -489,6 +604,30 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         await gate.liveDemandSettled()
         _ = try await task.value
         XCTAssertEqual(chunks.value, withoutGate * 2)
+    }
+
+    func testAChunkThatDoesNotRespondTimesOutAndKeepsTheOriginalTextWhileTheGateIsReleased() async throws {
+        let prefix = try await record()
+        let timedURL = documents.appendingPathComponent("\(prefix).timed.jsonl")
+        let outputURL = documents.appendingPathComponent("\(prefix).polished.md")
+        let logs = NoticeLog()
+        let gate = FusionGate()
+
+        _ = try await Polisher.polishFile(
+            timedURL: timedURL, outputURL: outputURL, maxCharacters: 4_000, timeZone: .current, gate: gate,
+            chunkTimeout: .milliseconds(100),
+            polishChunk: { _, _ in
+                try? await Task.sleep(for: .seconds(60))
+                return [(speaker: "私", text: "整形したはずの文")]
+            }, progress: { _, _ in }, log: { logs.add($0) })
+
+        let polished = try String(contentsOf: outputURL, encoding: .utf8)
+        XCTAssertTrue(polished.contains("いち"), "時間切れのchunkは整形前の文のまま残る")
+        XCTAssertFalse(polished.contains("整形したはずの文"))
+        XCTAssertTrue(logs.all.contains { $0.contains("timed out") })
+        // gateを握ったままにしない: ライブの合成が空いたgateをすぐ使える
+        let granted = try await gate.runStageTwo { true }
+        XCTAssertTrue(granted)
     }
     #endif
 

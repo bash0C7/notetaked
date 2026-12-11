@@ -147,3 +147,36 @@ private let device = InputDevice(name: "iPhoneのマイク", uid: "iphone", spat
     let pcm = try Data(contentsOf: CaptureSessionPaths.pcmURL(sessionDirectory: directory, source: .watch))
     #expect(CapturePCM.decode(pcm) == [0.1, 0.2])
 }
+
+@Test func rollbackPastTheDeviceLineWritesTheDeviceAgainWithTheNextBuffer() throws {
+    let directory = try makeDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let writer = try RawAudioWriter(directory: directory, source: .watch)
+    writer.noteDevice(device)
+    let start = try writer.checkpoint()
+    try writer.write(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000)
+
+    // 最初のまとまりの途中で失敗して先頭へ戻すと、device行ごと消える
+    try writer.rollback(to: start)
+    try writer.write(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000)
+    writer.close()
+
+    #expect(try metaLines(directory, source: .watch).contains(.device(sample: 0, device: device)))
+}
+
+@Test func rollbackAfterTheDeviceLineDoesNotWriteTheDeviceAgain() throws {
+    let directory = try makeDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let writer = try RawAudioWriter(directory: directory, source: .watch)
+    writer.noteDevice(device)
+    try writer.write(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000)
+    let checkpoint = try writer.checkpoint()
+    try writer.write(samples: [Float](repeating: 0.2, count: 8_000), bufferStartMS: 2_000_000)
+
+    try writer.rollback(to: checkpoint)
+    try writer.write(samples: [Float](repeating: 0.2, count: 8_000), bufferStartMS: 2_000_000)
+    writer.close()
+
+    let devices = try metaLines(directory, source: .watch).filter { if case .device = $0 { true } else { false } }
+    #expect(devices.count == 1)
+}

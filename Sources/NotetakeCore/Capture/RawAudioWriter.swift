@@ -11,6 +11,8 @@ public final class RawAudioWriter {
     private let source: Source
     private var anchorClock = AnchorClock()
     private var pendingDevice: InputDevice?
+    /// 最後に伝えられた入力機器。`rollback`が機器の行ごと戻した時に、書き直すため
+    private var lastNotedDevice: InputDevice?
 
     /// 次に書くsampleの番号（ここまでに書いたsample数）
     public private(set) var writtenSamples: Int64
@@ -61,6 +63,7 @@ public final class RawAudioWriter {
     /// 入力機器の変更を伝える。次の`write`の後にdevice行を書く
     public func noteDevice(_ device: InputDevice) {
         pendingDevice = device
+        lastNotedDevice = device
     }
 
     /// 16kHz monoのsampleを書き、先頭sampleの番号を返す。`bufferStartMS`はそのbufferの先頭の壁時計（epoch ms）。
@@ -111,7 +114,8 @@ public final class RawAudioWriter {
     }
 
     /// `checkpoint`より後に書いたsampleとmetaの行を捨てる。既に`checkpoint`以前しか無ければ何もしない。
-    /// 次に書くbufferには、必ずanchorを付け直す
+    /// 次に書くbufferには、必ずanchorを付け直す。戻した後のmetaに入力機器の行が無ければ、機器の行も付け直す
+    /// （戻した先より前にdevice行が無いと、以後の音声の入力機器が分からなくなるため）
     public func rollback(to checkpoint: RawAudioCheckpoint) throws {
         let pcmBytes = UInt64(checkpoint.samples) * UInt64(CapturePCM.bytesPerSample)
         if try pcm.seekToEnd() > pcmBytes {
@@ -124,10 +128,10 @@ public final class RawAudioWriter {
             try meta.seekToEnd()
         }
         anchorClock.reset()
-        pendingDevice = nil
         // 捨てた行を、時刻対応から外す
         let url = CaptureSessionPaths.metaURL(sessionDirectory: directory, source: source)
         timeline = CaptureTimeline(lines: try MetaTailReader(url: url).readNew())
+        pendingDevice = timeline.devices.isEmpty ? lastNotedDevice : nil
     }
 
     public func close() {

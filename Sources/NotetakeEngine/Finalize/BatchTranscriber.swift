@@ -127,16 +127,25 @@ public enum BatchTranscriber {
         let inputs = PCMChunkSequence(
             source: source, targetSampleRate: format.sampleRate, targetCommonFormat: format.commonFormat,
             progress: progress)
+        // `collector`は構造化されていないTaskで、親の取り消しが届かない。継続の打ち切りでanalyzerごと止めるため、
+        // 取り消しの通知で両方へ伝える（伝えないと、取り消しに応じずに完走するか、`collector.value`で待ち続ける）
         let collector = Task { try await collect() }
-        do {
-            try await analyzer.start(inputSequence: inputs)
-            try await analyzer.finalizeAndFinishThroughEndOfInput()
-        } catch {
+        return try await withTaskCancellationHandler {
+            do {
+                try await analyzer.start(inputSequence: inputs)
+                try await analyzer.finalizeAndFinishThroughEndOfInput()
+            } catch {
+                collector.cancel()
+                await analyzer.cancelAndFinishNow()
+                // Speechが取り消しを自分のerror型で返しても、取り消しとして上へ伝える
+                if Task.isCancelled { throw CancellationError() }
+                throw error
+            }
+            return try await collector.value
+        } onCancel: {
             collector.cancel()
-            await analyzer.cancelAndFinishNow()
-            throw error
+            Task { await analyzer.cancelAndFinishNow() }
         }
-        return try await collector.value
     }
 }
 

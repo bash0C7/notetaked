@@ -156,7 +156,8 @@ actor LiveTranscription {
 
     private func acceptPrimary(id: UUID, candidate: FusionCandidate) {
         guard let location = locator.locate(startMS: candidate.startMS, endMS: candidate.endMS) else {
-            report("時刻の基準点が無いため発話を出せません: \(candidate.text)")
+            // 本文はlog（serve.log）に残さない
+            report("時刻の基準点が無いため発話を出せません（\(candidate.text.count)文字、\(candidate.startMS)〜\(candidate.endMS)ms）")
             return
         }
         located[id] = location

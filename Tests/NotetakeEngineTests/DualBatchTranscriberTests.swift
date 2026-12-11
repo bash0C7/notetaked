@@ -19,6 +19,20 @@ private struct FakeRecognizer: BatchRecognizer {
 
 private struct Boom: Error {}
 
+/// 取り消されるまで待ち、取り消しを`CancellationError`ではなく自分のerror型で返す偽の認識（SpeechAnalyzerなどの振る舞い）
+private struct CancelledInItsOwnWay: BatchRecognizer {
+    func recognize(
+        source: MappedPCMSampleSource, progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> [TranscribedPhrase] {
+        do {
+            try await Task.sleep(for: .seconds(60))
+        } catch {
+            throw Boom()
+        }
+        return []
+    }
+}
+
 private final class Box<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: Value
@@ -109,5 +123,21 @@ final class DualBatchTranscriberTests: XCTestCase {
             progress: { fraction in reported.update { $0.append(fraction) } })
 
         XCTAssertEqual(reported.value.sorted(), [0.5, 1.0])
+    }
+
+    func testADictationErrorThrownWhileCancelledIsNotLoggedAsADictationFailure() async throws {
+        let source = try source()
+        let logs = Box<[String]>([])
+        let task = Task {
+            try await DualBatchTranscriber.transcribe(
+                source: source, speech: CancelledInItsOwnWay(), dictation: CancelledInItsOwnWay(),
+                log: { message in logs.update { $0.append(message) } }, progress: { _ in })
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+
+        let result = await task.result
+        if case .success = result { XCTFail("取り消された認識は成功にならない") }
+        XCTAssertEqual(logs.value, [], "取り消しをDの失敗として縮退させない")
     }
 }

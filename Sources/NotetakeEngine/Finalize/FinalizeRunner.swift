@@ -66,7 +66,7 @@ public struct FinalizeEngines: Sendable {
     #endif
 
     /// 話者分離のmodelを用意できない（通信できない等）、または話者分離が失敗した時に、話者分離なしで一段目を続ける形にする。
-    /// 話者の区間が空なので全発話がownerになる。取り消し（`CancellationError`）は縮退せずそのまま投げる
+    /// 話者の区間が空なので全発話がownerになる。取り消し（`CancellationError`、または取り消された文脈で投げられたerror）は縮退せずそのまま投げる
     public func withoutDiarizerFallback(
         owner: String, prepare: @Sendable () async throws -> Void,
         log: @escaping @Sendable (String) -> Void = { _ in }, notice: @escaping @Sendable (String) -> Void
@@ -76,7 +76,7 @@ public struct FinalizeEngines: Sendable {
             try await prepare()
         } catch {
             // 継続の打ち切りで取得が中断された時に、縮退の通知を書かない
-            if error is CancellationError { throw error }
+            if CancellationJudge.isCancellation(error) { throw error }
             log("話者分離のmodelを用意できません: \(error)")
             notice(reason)
             var degraded = self
@@ -92,7 +92,7 @@ public struct FinalizeEngines: Sendable {
             do {
                 return try await diarize(source, speakers, progress)
             } catch {
-                if error is CancellationError { throw error }
+                if CancellationJudge.isCancellation(error) { throw error }
                 log("話者分離に失敗しました: \(error)")
                 notice(reason)
                 progress(1)

@@ -25,6 +25,8 @@ public enum StandaloneFinalizerError: Error, CustomStringConvertible, Equatable 
     case sessionInfoMissing(String)
     case resultMissing(String)
     case resultMismatch(expected: Int, actual: Int?)
+    /// 収録がまだ開いている（Watchの小片が届き続ける・マイクで収録中）。閉じた時に通常の経路で確定するので、今は行わない
+    case recordingOpen(String)
 
     public var description: String {
         switch self {
@@ -32,6 +34,7 @@ public enum StandaloneFinalizerError: Error, CustomStringConvertible, Equatable 
         case .resultMissing(let prefix): return "\(prefix)の一段目の結果（finalize.json）がありません"
         case .resultMismatch(let expected, let actual):
             return "確定処理の結果の回が合いません（期待 \(expected)、結果 \(actual.map(String.init) ?? "なし")）"
+        case .recordingOpen(let prefix): return "\(prefix)はまだ収録が開いているため、確定を見送ります"
         }
     }
 }
@@ -65,12 +68,16 @@ public actor StandaloneFinalizer {
         public var gate: FusionGate?
         public var fusionTimeout: Duration
         public var now: @Sendable () -> Date
+        /// 収録がまだ開いているか。開いている収録の`timed.jsonl`へは、ライブの書き手が書き続けるので、確定は書かない。
+        /// 起動時の回復の対象（scan）は仕事を始める前の時点のものなので、除外は仕事を始める時にここで判断する
+        public var isRecordingOpen: @Sendable (_ prefix: String) async -> Bool
 
         public init(
             captureRoot: URL, outputDirectory: URL, engines: @escaping EnginesFactory,
             fusionModel: @escaping @Sendable () -> FusionModel?,
             glossary: @escaping @Sendable (_ owner: String) -> Glossary, gate: FusionGate? = nil,
-            fusionTimeout: Duration = .seconds(10), now: @escaping @Sendable () -> Date = { Date() }
+            fusionTimeout: Duration = .seconds(10), now: @escaping @Sendable () -> Date = { Date() },
+            isRecordingOpen: @escaping @Sendable (_ prefix: String) async -> Bool = { _ in false }
         ) {
             self.captureRoot = captureRoot
             self.outputDirectory = outputDirectory
@@ -80,6 +87,7 @@ public actor StandaloneFinalizer {
             self.gate = gate
             self.fusionTimeout = fusionTimeout
             self.now = now
+            self.isRecordingOpen = isRecordingOpen
         }
     }
 
@@ -116,10 +124,12 @@ public actor StandaloneFinalizer {
     /// 成功で消し、取り消し（継続の打ち切り）と手動（`manual`）の失敗では開始前の値へ戻す
     /// - Parameter importOnly: `finalize.json`が既にあり、認識を行わず取り込みだけ行う（回復の`importResult`）。
     ///   認識しないので開始前の加算はせず、失敗した時だけ数える
+    /// - Throws: 収録がまだ開いていれば`StandaloneFinalizerError.recordingOpen`（何も書かず、回数も数えない）
     public func finalize(
         prefix: String, speakers: Int?, manual: Bool = false, importOnly: Bool = false,
         progress: @escaping @Sendable (FinalizeUpdate) -> Void
     ) async throws {
+        if await configuration.isRecordingOpen(prefix) { throw StandaloneFinalizerError.recordingOpen(prefix) }
         let captureDirectory = directory(prefix)
         let before = (try? FinalizeAttempts.read(sessionDirectory: captureDirectory)) ?? 0
         if !importOnly { try? FinalizeAttempts.write(before + 1, sessionDirectory: captureDirectory) }
@@ -128,7 +138,7 @@ public actor StandaloneFinalizer {
                 prefix: prefix, speakers: speakers, importOnly: importOnly, captureDirectory: captureDirectory,
                 progress: progress)
             clearRefinalizeRequest(captureDirectory: captureDirectory)
-        } catch is CancellationError {
+        } catch where CancellationJudge.isCancellation(error) {
             // 打ち切りは失敗でなく、確定し直しの依頼も残す（次に続きから行う）
             if !importOnly { try? FinalizeAttempts.write(before, sessionDirectory: captureDirectory) }
             throw CancellationError()
@@ -232,9 +242,11 @@ public actor StandaloneFinalizer {
 
     /// 二段目の合成。`candidates.jsonl`の、結果が無い行（`.kept(.unavailable)`は、modelがあれば合成し直す）を直列に合成し、
     /// L3の改訂を`timed.jsonl`へ足して`final.md`を書き直す。済んだ行は読み直すだけなので、落ちた後は続きから進む。
-    /// 仕事が残っていなければ何もせず0を返す。足した改訂の数を返す
+    /// 仕事が残っていなければ何もせず0を返す。足した改訂の数を返す。
+    /// 収録がまだ開いていれば`StandaloneFinalizerError.recordingOpen`を投げる
     @discardableResult
     public func fuse(prefix: String, progress: @escaping @Sendable (FinalizeUpdate) -> Void) async throws -> Int {
+        if await configuration.isRecordingOpen(prefix) { throw StandaloneFinalizerError.recordingOpen(prefix) }
         let info = try readInfo(prefix: prefix)
         let output = configuration.outputDirectory
         let records = try await archive.readRecords(prefix: prefix, in: output)

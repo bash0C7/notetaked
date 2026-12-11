@@ -443,7 +443,9 @@ public actor WatchRecordingIngest {
         }
         let state = WatchRecordingState(
             session: session, prefix: prefix, device: first?.device ?? device ?? "", deviceName: first?.deviceName ?? "Apple Watch",
-            owner: first?.owner ?? "", assembly: WatchRecordingAssembly())
+            owner: first?.owner ?? "", assembly: WatchRecordingAssembly(),
+            // 最初の小片の途中で落ちても、開き直した時に生音声を先頭へ戻せるように（nilだと戻さず、書きかけが二重になる）
+            rawCommit: RawAudioCheckpoint(samples: 0, metaBytes: 0))
         book[session] = state
         return state
     }

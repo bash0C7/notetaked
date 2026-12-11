@@ -525,6 +525,29 @@ final class WatchRecordingIngestTests: XCTestCase {
         XCTAssertEqual(try pcm(prefix).count, try sampleCount(0) + sampleCount(1))
     }
 
+    func testHalfWrittenAudioOfTheVeryFirstChunkIsDroppedAndTheInputDeviceIsWrittenAgain() async throws {
+        let fault = WriteFault()
+        let first = makeRig(fault: fault)
+        // 最初の小片の途中（足し終えた記録が無い）で処理が落ちた状況: 1秒目は書けて2秒目で失敗し、
+        // その後に別の書きかけが残ったままprocessが落ちたものとする
+        fault.arm(failingOnCall: 2)
+        await first.ingest.ingest(try input(0, startAtMS: startMS, token: "first"))
+        let pipeline = await first.recognizers.pipelines[0]
+        await pipeline.abort()
+        let pcmURL = captureDirectory(prefix).appendingPathComponent("watch.pcm")
+        let handle = try FileHandle(forWritingTo: pcmURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: CapturePCM.encode([Float](repeating: 0.3, count: 5_000)))
+        try handle.close()
+
+        let second = makeRig()
+        await second.ingest.ingest(try input(0, startAtMS: startMS, token: "again"))
+
+        XCTAssertEqual(try pcm(prefix).count, try sampleCount(0), "最初の小片の書きかけも、先頭へ戻してから書く")
+        let meta = try MetaTailReader(url: captureDirectory(prefix).appendingPathComponent("watch.meta.jsonl")).readNew()
+        XCTAssertEqual(meta.filter { if case .device = $0 { true } else { false } }.count, 1, "戻した後も入力機器の行がある")
+    }
+
     // MARK: - logの間引き
 
     func testTheRetryLogIsWrittenOnceAndOnTheRecoveryOnly() async throws {

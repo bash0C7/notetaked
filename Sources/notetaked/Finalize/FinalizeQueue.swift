@@ -270,7 +270,7 @@ actor FinalizeQueue {
             await dependencies.emit(.log("\(prefix): 合成が終わりました（\(revisions.count)件）"))
             await reportRecovery(prefix)
             await setState(FinalizeStateEvent(prefix: prefix, phase: .finalized, run: run))
-        } catch is CancellationError {
+        } catch where CancellationJudge.isCancellation(error) {
             // 確定し直しかserveの停止による取り消し。状態は取り消した側が決める（済んだ行は`candidates.jsonl`に残っている）
             return
         } catch {

@@ -52,7 +52,7 @@ public enum DualBatchTranscriber {
             do {
                 return try await dictation.recognize(source: source) { mix.update(1, $0) }
             } catch {
-                if error is CancellationError { throw error }
+                if CancellationJudge.isCancellation(error) { throw error }
                 log("Dの認識に失敗したため、Sだけで認識する: \(error)")
                 mix.update(1, 1)
                 return []

@@ -13,6 +13,22 @@ private final class WeakBox<T: AnyObject>: @unchecked Sendable {
     init(_ value: T) { self.value = value }
 }
 
+/// 確定が「この収録はまだ開いているか」を問い合わせる口。確定の部品（`MobileFinalizer`）は`MobileModel`より先に作るので、
+/// 問い合わせ先は後から結ぶ。結ぶまでは「開いていない」と答える
+private final class RecordingOpenProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var query: (@Sendable (String) async -> Bool)?
+
+    func bind(_ query: @escaping @Sendable (String) async -> Bool) {
+        lock.withLock { self.query = query }
+    }
+
+    func isOpen(_ prefix: String) async -> Bool {
+        let query = lock.withLock { self.query }
+        return await query?(prefix) ?? false
+    }
+}
+
 /// iPhone appの中心的な状態: 設定・Recorder・Watchの中継をまとめ、UIへ状態を出す
 @MainActor
 @Observable
@@ -88,8 +104,14 @@ final class MobileModel {
     private static let retentionDefaultsKey = "watchRetentionLastRunMS"
     private static let retentionIntervalMS: Int64 = 86_400_000
 
+    /// 収録が開いているかの問い合わせ。`finalizer`を`init`の中で先に作るため、問い合わせ先（`self`）は後から結ぶ
+    private let openProbe = RecordingOpenProbe()
+
     init() {
-        finalizer = MobileFinalizer(gate: livePipeline.gate)
+        let probe = openProbe
+        finalizer = MobileFinalizer(gate: livePipeline.gate, isRecordingOpen: { await probe.isOpen($0) })
+        let box = WeakBox(self)
+        probe.bind { prefix in await Self.isRecordingOpen(prefix: prefix, in: box) }
         DiagnosticsStore.migrateFromDocuments()
         if let data = try? Data(contentsOf: DiagnosticsStore.watchStatusURL()),
             let json = String(data: data, encoding: .utf8),
@@ -115,6 +137,15 @@ final class MobileModel {
         let directory = base.appendingPathComponent("Notetake", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
+    }
+
+    /// 収録がまだ開いているか（確定を見送る判断）。マイクで収録中（停止の処理の途中を含む）か、Watchの収録がまだ閉じていない。
+    /// 起動時の回復のscanは、その後に開いた収録を知らないので、確定を始める時点でここで確かめる
+    @MainActor
+    private static func isRecordingOpen(prefix: String, in box: WeakBox<MobileModel>) async -> Bool {
+        guard let model = box.value else { return false }
+        if (model.isRecording || model.isMicBusy), model.lastPrefix == prefix { return true }
+        return await model.watchIngest?.openPrefixes().contains(prefix) ?? false
     }
 
     // MARK: - Watch relay

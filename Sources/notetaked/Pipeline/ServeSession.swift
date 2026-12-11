@@ -146,7 +146,6 @@ actor ServeSession {
             await writeDesiredStopped()
             return
         }
-        await control.send(.status(statusEvent()))
         await control.send(.log("resumed \(recording.prefix)"))
     }
 
@@ -201,9 +200,8 @@ actor ServeSession {
             await control.send(.error(ServeMessage.alreadyRecording))
             return
         }
-        if await startNewRecording(keepingCapture: false) {
-            await control.send(.status(statusEvent()))
-        }
+        // 成功した時の`.status`は`beginLive`が送る
+        _ = await startNewRecording(keepingCapture: false)
     }
 
     /// 新しい収録を始める。出力ファイルへ収録とMacの記録を書き、生音声ディレクトリへ`session.json`を書いてから、
@@ -254,7 +252,7 @@ actor ServeSession {
     }
 
     /// sourceごとにライブの文字起こしを始め、収録中の状態へ移る。失敗したら始めた分を止めて`false`を返す。
-    /// 先に全sourceの文字起こしを始め、状態を整えてから結果の受け取りを始める。
+    /// 先に全sourceの文字起こしを始め、状態を整えて`.status`を送ってから結果の受け取りを始める。
     /// 受け取りが先に動くと、確定した発話を保存先が無いまま落とす
     private func beginLive(
         prefix: String, sessionDirectory: URL, startAtEnd: Bool, keepingCapture: Bool, reconciler: Reconciler,
@@ -301,6 +299,9 @@ actor ServeSession {
                     await self?.handleFusion(id: result.id, outcome: result.outcome, prefix: prefix)
                 }
             })
+        // 新しい収録の`.status`を、結果の受け取りより先に送る。後だと、最初の発話の`.utterance`が先に届き、
+        // 画面が新しい収録の始まりを知らないまま、その発話を表示から落とす
+        await control.send(.status(statusEvent()))
         live = started.map { item in
             let source = item.source
             let streamOwner = item.owner
@@ -341,7 +342,8 @@ actor ServeSession {
     private func handleFinal(_ piece: LiveTranscription.Piece, source: Source, owner: String) async {
         guard !piece.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard let currentPrefix else {
-            await control.send(.log("収録していないため発話を保存できません: \(piece.text)"))
+            // 本文はlog（serve.log）に残さない
+            await control.send(.log("収録していないため発話を保存できません（\(piece.text.count)文字、\(piece.startMS)〜\(piece.endMS)ms）"))
             return
         }
         seq += 1
@@ -629,7 +631,6 @@ actor ServeSession {
         }
         await finishRecording()
         if await startNewRecording(keepingCapture: true), let currentPrefix {
-            await control.send(.status(statusEvent()))
             await control.send(.log("rotated \(oldPrefix) -> \(currentPrefix)"))
         } else {
             captureStatuses = []

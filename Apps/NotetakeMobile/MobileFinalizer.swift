@@ -13,11 +13,7 @@ import UIKit
 final class MobileFinalizer {
     /// 確定の仕事1件。`fuseOnly`は一段目が済んでいて二段目だけが残っている（回復）
     struct Job: Equatable, Sendable {
-        enum Kind: Equatable, Sendable {
-            case full
-            case importOnly
-            case fuseOnly
-        }
+        typealias Kind = FinalizeJobKind
 
         var prefix: String
         var kind: Kind
@@ -52,8 +48,11 @@ final class MobileFinalizer {
     private var hadFailure = false
     private let continued = ContinuedProcessingBridge()
 
-    /// - Parameter gate: ライブの合成と二段目がmodelを同時に呼ばないための、app全体で1つの`FusionGate`
-    init(gate: FusionGate) {
+    /// - Parameters:
+    ///   - gate: ライブの合成と二段目がmodelを同時に呼ばないための、app全体で1つの`FusionGate`
+    ///   - isRecordingOpen: 収録がまだ開いているか（マイクで収録中・Watchの小片が届き続ける）。
+    ///     開いている収録は、仕事を始める時点で見送る
+    init(gate: FusionGate, isRecordingOpen: @escaping @Sendable (String) async -> Bool) {
         let documents = MobileRecordingStore.documentsDirectory()
         self.documents = documents
         self.gate = gate
@@ -71,7 +70,7 @@ final class MobileFinalizer {
                         glossaryURL: GlossaryFile.defaultURL, owner: owner, outputDirectory: documents
                     ) { Diag.log("glossary: \($0)") }
                 },
-                gate: gate))
+                gate: gate, isRecordingOpen: isRecordingOpen))
         continued.owner = self
     }
 
@@ -224,7 +223,8 @@ final class MobileFinalizer {
             switch outcome {
             case .completed: break
             case .failed: hadFailure = true
-            case .interrupted: queue.insert(job, at: 0)
+            case .interrupted(let resume): queue.insert(resume, at: 0)
+            case .skipped: break
             }
             revision += 1
         }
@@ -232,7 +232,14 @@ final class MobileFinalizer {
         continued.end(success: !hadFailure && !suspended)
     }
 
-    private enum Outcome { case completed, failed, interrupted }
+    private enum Outcome {
+        case completed
+        case failed
+        /// 継続が打ち切られた。順番待ちの先頭へ戻す仕事（一段目が済んでいれば二段目だけ）
+        case interrupted(Job)
+        /// 収録がまだ開いていて確定を見送った。閉じた時に通常の経路で順番待ちへ入る
+        case skipped
+    }
 
     /// 一段目の割合の上限。二段目が残っているかは一段目が済むまで分からないので、全体の6割を一段目に割り当てる
     private static let firstStageShare = 0.6
@@ -259,10 +266,22 @@ final class MobileFinalizer {
             states[prefix] = FinalizeStateEvent(prefix: prefix, phase: .finalized)
             continued.update(fraction: overallFraction(for: job), subtitle: "完了")
             return .completed
-        } catch is CancellationError {
+        } catch let error as StandaloneFinalizerError where error == .recordingOpen(prefix) {
+            Diag.log("finalize: \(prefix): 収録が開いているため見送ります（閉じた時に確定します）")
+            states[prefix] = nil
+            progress[prefix] = nil
+            return .skipped
+        } catch where CancellationJudge.isCancellation(error) {
             states[prefix] = FinalizeStateEvent(prefix: prefix, phase: .waiting)
             messages[prefix] = "確定を中断しました。アプリを開くと続きから行います"
-            return .interrupted
+            var resume = job
+            resume.kind = job.kind.afterInterruption(firstStageDone: firstStageDone)
+            // 二段目だけになった仕事は、人数の指定も手動の扱いも使わない（一段目の失敗の数え方にだけ効く）
+            if resume.kind == .fuseOnly {
+                resume.speakers = nil
+                resume.manual = false
+            }
+            return .interrupted(resume)
         } catch {
             Diag.log("finalize: \(prefix): \(error)")
             if firstStageDone {
@@ -293,7 +312,7 @@ final class MobileFinalizer {
     private func overallFraction(for job: Job) -> Double { progress[job.prefix] ?? 0 }
 
     /// 継続が打ち切られた（時間切れ・資源不足）。進めている仕事を取り消して、前面に戻るまで新しい仕事を始めない。
-    /// 取り消した仕事は順番待ちの先頭へ戻り、一段目なら最初から、二段目なら`candidates.jsonl`の続きから行う
+    /// 取り消した仕事は順番待ちの先頭へ戻り、一段目なら最初から、一段目が済んでいれば二段目だけを`candidates.jsonl`の続きから行う
     fileprivate func continuedProcessingExpired() {
         suspended = true
         worker?.cancel()

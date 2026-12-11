@@ -71,8 +71,15 @@ public enum Polisher {
         }
     }
 
+    /// 1 chunkの整形を待つ上限。応答しないmodelがgateを握り続けると、iPhoneではライブの合成が止まり続けるため、
+    /// 時間切れのchunkは整形前の文のまま残して先へ進む。
+    /// 合成の1件（`FusionExecution`の10秒）と同じにはしない: chunkは最大`PolishChunker.defaultMaxCharacters`文字
+    /// （約1500 token）を丸ごと生成させるので、正常な整形でも数十秒かかり、10秒だと整形がほぼ全部落ちる。
+    /// 生成が遅い端末でも終わる余裕を見て、長めの120秒にしている
+    public static let chunkTimeout: Duration = .seconds(120)
+
     /// `<prefix>.timed.jsonl`を整形して`outputURL`（`<prefix>.polished.md`）へ原子的に書く。
-    /// 発話が無ければ空のファイルを書く。chunkの整形に失敗した部分は原文のまま残る（`PolishChunker.merge`）
+    /// 発話が無ければ空のファイルを書く。chunkの整形に失敗した部分・`chunkTimeout`を過ぎた部分は原文のまま残る（`PolishChunker.merge`）
     /// - Parameter gate: 渡すと、chunkごとの呼び出しを二段目の合成と同じ規則で`FusionGate`に通す（ライブの合成を優先し、
     ///   modelを同時に呼ばない。iPhoneはライブと同じprocess・同じmodelのため）。nilなら（Macの`notetaked polish`）
     ///   gateを通さず、従来と同じに動く
@@ -80,12 +87,14 @@ public enum Polisher {
     @discardableResult
     public static func polishFile(
         timedURL: URL, outputURL: URL, maxCharacters: Int = PolishChunker.defaultMaxCharacters,
-        timeZone: TimeZone = .current, gate: FusionGate? = nil, progress: @Sendable (Int, Int) -> Void = { _, _ in },
+        timeZone: TimeZone = .current, gate: FusionGate? = nil, chunkTimeout: Duration = Polisher.chunkTimeout,
+        progress: @Sendable (Int, Int) -> Void = { _, _ in },
         log: @escaping @Sendable (String) -> Void = Polisher.writeToStandardError
     ) async throws -> URL {
         if let reason = availabilityError() { throw PolishError.unavailable(reason) }
         return try await polishFile(
             timedURL: timedURL, outputURL: outputURL, maxCharacters: maxCharacters, timeZone: timeZone, gate: gate,
+            chunkTimeout: chunkTimeout,
             polishChunk: { chunk, index in await polish(chunk: chunk, index: index, log: log) }, progress: progress,
             log: log)
     }
@@ -93,8 +102,9 @@ public enum Polisher {
     /// chunkの整形を差し替えられる版（modelを使えない環境のテスト用）
     static func polishFile(
         timedURL: URL, outputURL: URL, maxCharacters: Int, timeZone: TimeZone, gate: FusionGate?,
+        chunkTimeout: Duration = Polisher.chunkTimeout,
         polishChunk: @escaping @Sendable (PolishChunk, Int) async -> [(speaker: String, text: String)]?,
-        progress: @Sendable (Int, Int) -> Void, log: @Sendable (String) -> Void
+        progress: @Sendable (Int, Int) -> Void, log: @escaping @Sendable (String) -> Void
     ) async throws -> URL {
         let text = try String(contentsOf: timedURL, encoding: .utf8)
         let records = NDJSON.decodeAll(text)
@@ -115,10 +125,19 @@ public enum Polisher {
             try Task.checkCancellation()
             log("polish: chunk \(offset + 1)/\(chunks.count)")
             let index = offset + 1
+            // 時間切れはgateの中で数える（gateを握ったままにしない）。nilは失敗と同じく、整形前の文のまま残る
+            let bounded: @Sendable () async -> [(speaker: String, text: String)]? = {
+                let result = await ChunkRace.run(timeout: chunkTimeout) { await polishChunk(chunk, index) }
+                if case .timedOut = result {
+                    log("polish: chunk \(index) timed out")
+                    return nil
+                }
+                return result.value ?? nil
+            }
             if let gate {
-                outputs.append(try await gate.runStageTwo { await polishChunk(chunk, index) })
+                outputs.append(try await gate.runStageTwo { await bounded() })
             } else {
-                outputs.append(await polishChunk(chunk, index))
+                outputs.append(await bounded())
             }
             progress(offset + 1, chunks.count)
         }
@@ -146,6 +165,78 @@ public enum Polisher {
             lines.append("\(offset + 1). \(turn.speaker): \(turn.text)")
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+/// chunkの整形とtimeoutの先着1つを返す。応答しない整形は取り消しに応じないことがあるので、structured concurrencyで競わせず、
+/// 先に決着した方を返して残りは放っておく（taskGroupだと取り消しに応じない側を待ってしまう。`FusionExecution`と同じ考え方）
+enum ChunkRace {
+    enum Outcome<Value: Sendable>: Sendable {
+        case finished(Value)
+        case timedOut
+
+        var value: Value? {
+            if case .finished(let value) = self { return value }
+            return nil
+        }
+    }
+
+    /// 呼び出しが取り消された時も、整形の完了を待たず`timedOut`を返す
+    static func run<Value: Sendable>(
+        timeout: Duration, operation: @escaping @Sendable () async -> Value
+    ) async -> Outcome<Value> {
+        let race = Race<Value>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                race.start(continuation)
+                race.add(Task { race.resolve(.finished(await operation())) })
+                race.add(
+                    Task {
+                        try? await Task.sleep(for: timeout)
+                        race.resolve(.timedOut)
+                    })
+            }
+        } onCancel: {
+            race.resolve(.timedOut)
+        }
+    }
+
+    private final class Race<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Outcome<Value>, Never>?
+        private var early: Outcome<Value>?
+        private var tasks: [Task<Void, Never>] = []
+        private var resolved = false
+
+        func start(_ continuation: CheckedContinuation<Outcome<Value>, Never>) {
+            // 継続を渡す前に取り消されていたら、決着済みの結果をそのまま返す
+            let ready = lock.withLock { () -> Outcome<Value>? in
+                if let early { return early }
+                self.continuation = continuation
+                return nil
+            }
+            if let ready { continuation.resume(returning: ready) }
+        }
+
+        func add(_ task: Task<Void, Never>) {
+            let cancelNow = lock.withLock {
+                if !resolved { tasks.append(task) }
+                return resolved
+            }
+            if cancelNow { task.cancel() }
+        }
+
+        func resolve(_ result: Outcome<Value>) {
+            let (continuation, tasks) = lock.withLock { () -> (CheckedContinuation<Outcome<Value>, Never>?, [Task<Void, Never>]) in
+                guard !resolved else { return (nil, []) }
+                resolved = true
+                if continuation == nil { early = result }
+                defer { self.continuation = nil; self.tasks = [] }
+                return (self.continuation, self.tasks)
+            }
+            continuation?.resume(returning: result)
+            for task in tasks { task.cancel() }
+        }
     }
 }
 #endif
