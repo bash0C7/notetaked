@@ -32,6 +32,17 @@ public struct FusionCandidate: Codable, Sendable, Equatable {
 
     /// 半開区間`[startMS, endMS)`が1msでも重なるか。
     func overlaps(_ other: FusionCandidate) -> Bool {
-        startMS < other.endMS && other.startMS < endMS
+        overlapMS(with: other) > 0
+    }
+
+    func overlapMS(with other: FusionCandidate) -> Int64 {
+        max(0, min(endMS, other.endMS) - max(startMS, other.startMS))
+    }
+
+    /// 組にしてよいか。重なりが短い方の長さの半分以上（1msだけ重なる別の発話を組にしない）。
+    func belongs(with other: FusionCandidate) -> Bool {
+        let overlap = overlapMS(with: other)
+        let shorter = min(endMS - startMS, other.endMS - other.startMS)
+        return overlap > 0 && overlap * 2 >= shorter
     }
 }

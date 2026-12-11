@@ -9,16 +9,43 @@ public enum FabricationGuard {
     /// 通らなくても、どれか1つの候補との文字単位の差分が「用語集の語への置き換え」だけなら通す
     /// （固有名詞の聞き違いを直すため）。用語集の語を無関係な場所に差し込む作りすぎは、
     /// 置き換える相手が無い純粋な挿入になるので通さない。
+    /// どちらの規則でも、数字の列は候補に同じ形で在るものだけ、長さは最長の候補textの1.3倍までを許す。
     public static func accepts(output: String, candidates: [FusionCandidate], glossary: [String]) -> Bool {
         let normalizedOutput = normalize(output)
         guard !normalizedOutput.isEmpty else { return false }
 
+        let texts = candidates.map { normalize($0.text) }
         let candidateTexts = candidates.flatMap { [$0.text] + $0.alternatives }.map(normalize).filter { !$0.isEmpty }
-        let glossaryTerms = glossary.map(normalize).filter { !$0.isEmpty }
-        let shortestText = candidates.map { normalize($0.text).count }.filter { $0 > 0 }.min() ?? 0
-        let keepsEnoughContent = normalizedOutput.count * 100 >= shortestText * minOutputPercent
+        // 長い入力はLCSの表が大きくなるので、検査せずL1に倒す。
+        guard normalizedOutput.count <= maxCharacters, candidateTexts.allSatisfy({ $0.count <= maxCharacters })
+        else { return false }
+
+        let longestText = texts.map(\.count).max() ?? 0
+        guard normalizedOutput.count * 10 <= longestText * maxOutputTenths else { return false }
+        guard numbersAreGrounded(output, candidates: candidates) else { return false }
+
+        let floorBase = lengthFloorBase(candidates)
+        let keepsEnoughContent = normalizedOutput.count * 100 >= floorBase * minOutputPercent
         if keepsEnoughContent, coveredByNgrams(normalizedOutput, sources: candidateTexts) { return true }
+
+        let glossaryTerms = glossary.map(normalize).filter { !$0.isEmpty }
+        guard !glossaryTerms.isEmpty else { return false }
         return candidateTexts.contains { isGlossaryReplacement(of: $0, by: normalizedOutput, glossary: glossaryTerms) }
+    }
+
+    private static let maxCharacters = 2_000
+
+    // 出力の長さの上限（最長の候補textの何/10倍か）。継ぎはぎで長くなった出力を通さない。
+    private static let maxOutputTenths = 13
+
+    // 話した語が消える出力を、3-gramが候補に含まれるだけで通さないための下限。
+    private static let minOutputPercent = 70
+
+    /// 時刻の正はSなので、下限の基準はSのtext（無ければ最短の候補text）。
+    private static func lengthFloorBase(_ candidates: [FusionCandidate]) -> Int {
+        let speech = candidates.filter { $0.engine == .speech }.map { normalize($0.text).count }.filter { $0 > 0 }
+        if let shortest = speech.min() { return shortest }
+        return candidates.map { normalize($0.text).count }.filter { $0 > 0 }.min() ?? 0
     }
 
     private static func coveredByNgrams(_ normalizedOutput: String, sources: [String]) -> Bool {
@@ -32,29 +59,65 @@ public enum FabricationGuard {
         }
     }
 
-    // 話した語が消える出力を、3-gramが候補に含まれるだけで通さないための下限（候補のtextのうち最短に対する比）。
-    private static let minOutputPercent = 70
+    // 符号つきの数字列。記号を消す正規化の前に取り出す（`-5`と`5`を別物として扱うため）。
+    private static func numbers(in text: String) -> Set<String> {
+        // Regexはconcurrency-safeでないので、static保持せず都度作る。
+        let pattern = /(?:マイナス|[-−])?[0-9]+(?:\.[0-9]+)?/
+        let folded = text.precomposedStringWithCompatibilityMapping.replacingOccurrences(of: ",", with: "")
+        return Set(folded.matches(of: pattern).map {
+            String($0.output).replacingOccurrences(of: "マイナス", with: "-").replacingOccurrences(of: "−", with: "-")
+        })
+    }
+
+    private static func numbersAreGrounded(_ output: String, candidates: [FusionCandidate]) -> Bool {
+        let known = candidates.reduce(into: Set<String>()) { known, candidate in
+            for text in [candidate.text] + candidate.alternatives { known.formUnion(numbers(in: text)) }
+        }
+        return numbers(in: output).isSubset(of: known)
+    }
 
     // 置き換えた塊の長さの比と、置き換えずに削った量の上限。
     private static let maxReplacementRatio = 3
     private static let maxPlainDeletionPercent = 20
+    // 差分で残る（一致する）文字が候補に占める下限。短い発話を丸ごと用語集の語にさせない。
+    private static let minKeptPercent = 30
+    private static let minKeptCharacters = 2
 
     private static func isGlossaryReplacement(of candidate: String, by output: String, glossary: [String]) -> Bool {
         let original = Array(candidate)
         let edited = Array(output)
         var plainDeleted = 0
+        var replacedDeleted = 0
         for hunk in diffHunks(original, edited) {
             if hunk.inserted.isEmpty {
                 plainDeleted += hunk.deleted.count
                 continue
             }
+            // 聞き違いの固有名詞は読み（かな）か英数字のまま出る。漢字の語を別の語にすり替えさせない。
             guard glossary.contains(String(hunk.inserted)),
                   !hunk.deleted.isEmpty,
+                  hunk.deleted.allSatisfy(isReadingCharacter),
                   hunk.deleted.count * maxReplacementRatio >= hunk.inserted.count,
                   hunk.deleted.count <= hunk.inserted.count * maxReplacementRatio
             else { return false }
+            replacedDeleted += hunk.deleted.count
         }
-        return plainDeleted * 100 <= original.count * maxPlainDeletionPercent
+        guard plainDeleted * 100 <= original.count * maxPlainDeletionPercent else { return false }
+        // 発話全体が固有名詞1語だけの時は、残る文字が無いので通さない（フィラーが名前に化ける害の方が大きい）。
+        let kept = original.count - plainDeleted - replacedDeleted
+        return kept >= minKeptCharacters && kept * 100 >= original.count * minKeptPercent
+    }
+
+    private static func isReadingCharacter(_ character: Character) -> Bool {
+        character.unicodeScalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 0x3040...0x309F, 0x30A0...0x30FF, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+                 0x61...0x7A:
+                return true
+            default:
+                return false
+            }
+        }
     }
 
     private struct Hunk {
@@ -64,10 +127,14 @@ public enum FabricationGuard {
 
     /// 最長共通部分列で揃え、一致の間にある削除側と挿入側の塊の組を返す。
     private static func diffHunks(_ a: [Character], _ b: [Character]) -> [Hunk] {
-        var lcs = Array(repeating: Array(repeating: 0, count: b.count + 1), count: a.count + 1)
+        let width = b.count + 1
+        // 平坦な配列。入力は2000文字までなのでUInt16で足りる。
+        var lcs = [UInt16](repeating: 0, count: (a.count + 1) * width)
         for i in stride(from: a.count - 1, through: 0, by: -1) {
             for j in stride(from: b.count - 1, through: 0, by: -1) {
-                lcs[i][j] = a[i] == b[j] ? lcs[i + 1][j + 1] + 1 : max(lcs[i + 1][j], lcs[i][j + 1])
+                lcs[i * width + j] = a[i] == b[j]
+                    ? lcs[(i + 1) * width + j + 1] + 1
+                    : max(lcs[(i + 1) * width + j], lcs[i * width + j + 1])
             }
         }
         var hunks: [Hunk] = []
@@ -83,7 +150,7 @@ public enum FabricationGuard {
                 flush()
                 i += 1
                 j += 1
-            } else if j == b.count || (i < a.count && lcs[i + 1][j] >= lcs[i][j + 1]) {
+            } else if j == b.count || (i < a.count && lcs[(i + 1) * width + j] >= lcs[i * width + j + 1]) {
                 current.deleted.append(a[i])
                 i += 1
             } else {

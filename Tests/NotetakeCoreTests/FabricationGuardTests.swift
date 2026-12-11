@@ -50,11 +50,15 @@ private func candidate(_ text: String, alternatives: [String] = []) -> FusionCan
         output: "晴れです曇り", candidates: [candidate("晴れで"), candidate("です曇り")], glossary: []))
 }
 
-@Test func guardAcceptsGlossaryTermThatIsWholeOutput() {
-    #expect(FabricationGuard.accepts(
+@Test func guardRejectsGlossaryTermThatReplacesWholeUtterance() {
+    #expect(!FabricationGuard.accepts(
         output: "大町", candidates: [candidate("おおまち")], glossary: ["大町"]))
-    #expect(FabricationGuard.accepts(
+    #expect(!FabricationGuard.accepts(
         output: "notetaked", candidates: [candidate("ノートテイクド")], glossary: ["notetaked"]))
+    #expect(!FabricationGuard.accepts(
+        output: "notetaked", candidates: [candidate("のーとていくど")], glossary: ["notetaked"]))
+    #expect(!FabricationGuard.accepts(
+        output: "アクター", candidates: [candidate("えーっと")], glossary: ["アクター"]))
 }
 
 @Test func guardDoesNotLetGlossaryTermLaunderSurroundingContent() {
@@ -86,7 +90,7 @@ private func candidate(_ text: String, alternatives: [String] = []) -> FusionCan
     #expect(FabricationGuard.accepts(
         output: "大町さんが来ました", candidates: [candidate("おおまちさんが来ました")], glossary: ["大町"]))
     #expect(FabricationGuard.accepts(
-        output: "notetaked", candidates: [candidate("のーとていくど")], glossary: ["notetaked"]))
+        output: "notetakedを起動する", candidates: [candidate("のーとていくどを起動する")], glossary: ["notetaked"]))
 }
 
 @Test func guardAcceptsGlossaryReplacementFoundOnlyInAlternatives() {
@@ -118,4 +122,58 @@ private func candidate(_ text: String, alternatives: [String] = []) -> FusionCan
 @Test func guardAcceptsFillerRemoval() {
     #expect(FabricationGuard.accepts(
         output: "今日は晴れです", candidates: [candidate("えー今日は晴れです")], glossary: []))
+}
+
+@Test func guardRejectsGlossaryTermReplacingWholeShortUtterance() {
+    for filler in ["あの", "はい", "うん"] {
+        #expect(!FabricationGuard.accepts(output: "田中", candidates: [candidate(filler)], glossary: ["田中"]), "\(filler)")
+        #expect(!FabricationGuard.accepts(output: "アクター", candidates: [candidate(filler)], glossary: ["アクター"]), "\(filler)")
+    }
+}
+
+@Test func guardRejectsGlossaryTermReplacingKanjiOrMixedWord() {
+    #expect(!FabricationGuard.accepts(
+        output: "今日はアクターです", candidates: [candidate("今日は晴れです")], glossary: ["アクター"]))
+    #expect(!FabricationGuard.accepts(
+        output: "佐藤さんが来ました", candidates: [candidate("田中さんが来ました")], glossary: ["佐藤"]))
+}
+
+@Test func guardRejectsPatchworkLongerThanLongestCandidate() {
+    let a = FusionCandidate(
+        engine: .speech, text: "彼は賛成した", alternatives: ["賛成した反対"], startMS: 0, endMS: 1_000)
+    let b = FusionCandidate(engine: .dictation, text: "彼は反対した", startMS: 0, endMS: 1_000)
+    #expect(!FabricationGuard.accepts(output: "彼は賛成した反対した", candidates: [a, b], glossary: []))
+}
+
+@Test func guardRejectsSwappedWordOrder() {
+    #expect(!FabricationGuard.accepts(
+        output: "大阪は東京より大きい", candidates: [candidate("東京は大阪より大きい")], glossary: []))
+}
+
+@Test func guardRejectsNumbersNotInAnyCandidate() {
+    #expect(!FabricationGuard.accepts(output: "-5度です", candidates: [candidate("5度です")], glossary: []))
+    #expect(!FabricationGuard.accepts(output: "100円です", candidates: [candidate("1000円です")], glossary: []))
+    #expect(!FabricationGuard.accepts(output: "マイナス5度です", candidates: [candidate("5度です")], glossary: []))
+    #expect(FabricationGuard.accepts(output: "5度です", candidates: [candidate("5度です")], glossary: []))
+    #expect(FabricationGuard.accepts(output: "-5度です", candidates: [candidate("-5度です")], glossary: []))
+}
+
+@Test func guardUsesSpeechTextAsLengthFloorBase() {
+    let s = FusionCandidate(engine: .speech, text: "今日は晴れです", startMS: 0, endMS: 1_000)
+    let d = FusionCandidate(engine: .dictation, text: "晴れ", startMS: 0, endMS: 1_000)
+    #expect(!FabricationGuard.accepts(output: "晴れ", candidates: [s, d], glossary: []))
+}
+
+@Test func guardRejectsOverlongInputWithoutDiffing() {
+    let long = String(repeating: "あ", count: 2_001)
+    #expect(!FabricationGuard.accepts(output: long, candidates: [candidate(long)], glossary: ["あ"]))
+}
+
+@Test func guardKeptCharacterShareBoundaryForGlossaryReplacement() {
+    // 候補10文字のうち3文字（30%）が残る
+    #expect(FabricationGuard.accepts(
+        output: "notetakedでした", candidates: [candidate("のーとていくどでした")], glossary: ["notetaked"]))
+    // 候補9文字のうち2文字（約22%）しか残らない
+    #expect(!FabricationGuard.accepts(
+        output: "notetakedです", candidates: [candidate("のーとていくどです")], glossary: ["notetaked"]))
 }

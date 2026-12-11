@@ -29,17 +29,18 @@ public struct CandidateAligner: Sendable {
         self.orphanTTLMS = orphanTTLMS
     }
 
+    /// 同じidを2回渡さない前提（渡すと同じprimaryが2回dueに出る）。
     public mutating func addPrimary(_ c: FusionCandidate, id: UUID, nowMS: Int64) {
         dropExpiredFinals(nowMS: nowMS)
         var entry = Pending(id: id, primary: c, arrivedMS: nowMS)
-        entry.secondaries = finals.map(\.candidate).filter { $0.overlaps(c) }
+        entry.secondaries = finals.map(\.candidate).filter { $0.belongs(with: c) }
         pending.append(entry)
     }
 
     public mutating func addSecondary(_ c: FusionCandidate, nowMS: Int64) {
         dropExpiredFinals(nowMS: nowMS)
         finals.append(Arrived(candidate: c, arrivedMS: nowMS))
-        for index in pending.indices where pending[index].primary.overlaps(c) {
+        for index in pending.indices where pending[index].primary.belongs(with: c) {
             pending[index].secondaries.append(c)
         }
         if let current = volatile, current.overlaps(c) {
@@ -59,7 +60,7 @@ public struct CandidateAligner: Sendable {
             if !entry.secondaries.isEmpty {
                 ready.append((entry.id, entry.primary, entry.secondaries.sorted { $0.startMS < $1.startMS }))
             } else if nowMS - entry.arrivedMS >= primaryWaitMS {
-                let fallback = volatile.flatMap { $0.overlaps(entry.primary) ? [$0] : nil } ?? []
+                let fallback = volatile.flatMap { $0.belongs(with: entry.primary) ? [$0] : nil } ?? []
                 ready.append((entry.id, entry.primary, fallback))
             } else {
                 waiting.append(entry)

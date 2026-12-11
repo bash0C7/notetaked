@@ -126,3 +126,42 @@ private func dictation(_ text: String, _ start: Int64, _ end: Int64) -> FusionCa
     #expect(aligner.due(nowMS: 1_001).isEmpty)
     #expect(aligner.due(nowMS: 9_000).isEmpty)
 }
+
+@Test func alignerDoesNotAttachSecondaryOverlappingByOneMillisecond() {
+    var aligner = CandidateAligner()
+    let id = UUID()
+    aligner.addPrimary(speech("前の発話", 0, 1_000), id: id, nowMS: 0)
+    aligner.addSecondary(dictation("次の発話", 999, 3_000), nowMS: 500)
+
+    #expect(aligner.due(nowMS: 500).isEmpty)
+    let due = aligner.due(nowMS: 4_000)
+    #expect(due[0].secondaries.isEmpty)
+}
+
+@Test func alignerAttachesBoundaryStraddlingSecondaryOnlyToThePrimaryItMostlyOverlaps() {
+    var aligner = CandidateAligner()
+    let left = UUID()
+    let right = UUID()
+    aligner.addPrimary(speech("前半", 0, 2_000), id: left, nowMS: 0)
+    aligner.addPrimary(speech("後半", 2_000, 4_000), id: right, nowMS: 0)
+    aligner.addSecondary(dictation("後半", 1_500, 2_600), nowMS: 1_000)
+
+    let due = aligner.due(nowMS: 1_000)
+    #expect(due.map(\.id) == [right])
+    #expect(due[0].secondaries.map(\.text) == ["後半"])
+    #expect(aligner.due(nowMS: 4_000)[0].secondaries.isEmpty)
+}
+
+@Test func alignerAttachesSecondaryStraddlingBoundaryToNeitherWhenBothOverlapsAreBelowHalf() {
+    var aligner = CandidateAligner()
+    let left = UUID()
+    let right = UUID()
+    aligner.addPrimary(speech("前", 0, 1_000), id: left, nowMS: 0)
+    aligner.addPrimary(speech("後", 1_200, 2_200), id: right, nowMS: 0)
+    aligner.addSecondary(dictation("またぐ", 800, 1_400), nowMS: 500)
+
+    #expect(aligner.due(nowMS: 500).isEmpty)
+    let due = aligner.due(nowMS: 4_000)
+    #expect(due.map(\.id) == [left, right])
+    #expect(due.allSatisfy { $0.secondaries.isEmpty })
+}
