@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 
 enum RecorderError: Error {
     case alreadyRunning

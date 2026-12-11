@@ -1,6 +1,7 @@
 #if canImport(Speech)
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 
 enum FinalizeRunnerError: Error, CustomStringConvertible {
     case noRawAudio(URL)

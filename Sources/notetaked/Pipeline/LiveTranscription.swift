@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 
 /// 収録中、1つのsourceの生音声を末尾まで追いかけて文字起こしする。
 /// 発話の時刻は`.meta.jsonl`のanchorから壁時計に直し、入力機器はdevice行から、音量は発話の範囲のsampleから求める

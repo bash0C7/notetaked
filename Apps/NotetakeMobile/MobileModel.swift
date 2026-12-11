@@ -1,5 +1,6 @@
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 import UIKit
 import WatchConnectivity
 

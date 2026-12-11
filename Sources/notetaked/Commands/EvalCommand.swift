@@ -1,6 +1,7 @@
 import ArgumentParser
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 
 #if canImport(Speech)
 @preconcurrency import AVFoundation

@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 import WatchConnectivity
 
 /// `replyHandler`はSendableでないので、MainActorへ渡して呼ぶためのbox。

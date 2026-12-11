@@ -2,34 +2,8 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import NotetakeCore
 import Speech
-
-public struct TranscriptPiece: Sendable, Equatable {
-    public var text: String
-    public var startMS: Int64  // origin + audio time
-    public var endMS: Int64
-    public var confidence: Double?  // runの transcriptionConfidence の平均。無ければnil
-    public var isFinal: Bool
-    /// run単位の時間範囲付きテキスト片（`text.runs`の`audioTimeRange`から作る）。
-    /// 空のテキストのrunは含まない。時間範囲を持たないrunはpiece全体の範囲を使う
-    public var runs: [TranscriptRun] = []
-
-    public init(
-        text: String,
-        startMS: Int64,
-        endMS: Int64,
-        confidence: Double?,
-        isFinal: Bool,
-        runs: [TranscriptRun] = []
-    ) {
-        self.text = text
-        self.startMS = startMS
-        self.endMS = endMS
-        self.confidence = confidence
-        self.isFinal = isFinal
-        self.runs = runs
-    }
-}
 
 public enum TranscriberError: Error {
     case unsupportedLocale(Locale)
@@ -37,7 +11,7 @@ public enum TranscriberError: Error {
 }
 
 @available(macOS 26, iOS 26, *)
-public actor Transcriber {
+public actor Transcriber: LiveRecognizer {
     /// SpeechTranscriber.supportedLocales に無ければ throw。installedLocales に無ければ AssetInventory.assetInstallationRequest(supporting:) → downloadAndInstall()
     public static func ensureAssets(locale: Locale) async throws {
         let target = locale.identifier(.bcp47)
@@ -50,12 +24,26 @@ public actor Transcriber {
         guard !installed.contains(where: { $0.identifier(.bcp47) == target }) else {
             return
         }
+        try await install(Self.makeTranscriber(locale: locale), locale: locale)
+    }
 
-        let transcriber = Self.makeTranscriber(locale: locale)
-        guard
-            let request = try await AssetInventory.assetInstallationRequest(supporting: [
-                transcriber
-            ])
+    /// `DictationTranscriber`の資産。2系統のライブ認識（`DualLiveTranscriber`）が使う
+    public static func ensureDictationAssets(locale: Locale) async throws {
+        let target = locale.identifier(.bcp47)
+        let supported = await DictationTranscriber.supportedLocales
+        guard supported.contains(where: { $0.identifier(.bcp47) == target }) else {
+            throw TranscriberError.unsupportedLocale(locale)
+        }
+
+        let installed = await DictationTranscriber.installedLocales
+        guard !installed.contains(where: { $0.identifier(.bcp47) == target }) else {
+            return
+        }
+        try await install(Self.makeDictationTranscriber(locale: locale), locale: locale)
+    }
+
+    private static func install(_ module: any SpeechModule, locale: Locale) async throws {
+        guard let request = try await AssetInventory.assetInstallationRequest(supporting: [module])
         else {
             return
         }
@@ -64,9 +52,11 @@ public actor Transcriber {
         try await request.downloadAndInstall()
     }
 
-    /// ライブの文字起こしは暫定の結果（`.volatileResults`）も受け取る。一括の文字起こしは確定した結果だけ受け取る
+    /// ライブの文字起こしは暫定の結果（`.volatileResults`）も受け取る。`.fastResults`で最初の文字が約11.5秒から約1秒、
+    /// 確定の遅れが約3〜11秒から約0.4〜1.1秒になる（spike）。一括の文字起こしは確定した結果だけ受け取る
     public static func makeTranscriber(
-        locale: Locale, reportingOptions: Set<SpeechTranscriber.ReportingOption> = [.volatileResults]
+        locale: Locale,
+        reportingOptions: Set<SpeechTranscriber.ReportingOption> = [.volatileResults, .fastResults]
     ) -> SpeechTranscriber {
         SpeechTranscriber(
             locale: locale,
@@ -76,9 +66,21 @@ public actor Transcriber {
         )
     }
 
-    private let transcriber: SpeechTranscriber
+    /// `.frequentFinalization`が無いと、短い発話の確定が入力を閉じるまで届かない（spike）。
+    /// `.alternativeTranscriptions`は付けない。確定が小片に分かれ、合成のCERも改善しなかった
+    public static func makeDictationTranscriber(locale: Locale) -> DictationTranscriber {
+        DictationTranscriber(
+            locale: locale,
+            contentHints: [],
+            transcriptionOptions: [],
+            reportingOptions: [.volatileResults, .frequentFinalization],
+            attributeOptions: [.audioTimeRange, .transcriptionConfidence]
+        )
+    }
+
     private let analyzer: SpeechAnalyzer
-    private let origin: Date
+    /// moduleの結果をpieceにして`sink`へ渡し続ける。moduleごとにresultの型が違うので、型を知る側がここへ閉じ込める
+    private let consume: @Sendable (@Sendable (TranscriptPiece) -> Void) async throws -> Void
     private var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
     /// The error (if any) that ended the results-consumption loop in
     /// `start()`. Recorded here so `finish()` can surface it instead of
@@ -109,10 +111,32 @@ public actor Transcriber {
         else {
             throw TranscriberError.noCompatibleAudioFormat
         }
-        self.transcriber = transcriber
         self.analyzer = SpeechAnalyzer(modules: [transcriber])
-        self.origin = origin
         self.inputFormat = format
+        self.consume = { sink in
+            for try await result in transcriber.results {
+                sink(Self.makePiece(from: result, origin: origin))
+            }
+        }
+    }
+
+    /// `DictationTranscriber`版。2系統のライブ認識でDとして使う
+    public init(dictationLocale locale: Locale, origin: Date) async throws {
+        let transcriber = Self.makeDictationTranscriber(locale: locale)
+        guard
+            let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [
+                transcriber
+            ])
+        else {
+            throw TranscriberError.noCompatibleAudioFormat
+        }
+        self.analyzer = SpeechAnalyzer(modules: [transcriber])
+        self.inputFormat = format
+        self.consume = { sink in
+            for try await result in transcriber.results {
+                sink(Self.makePiece(from: result, origin: origin))
+            }
+        }
     }
 
     /// analyzer.start(inputSequence:) し、結果をTranscriptPieceに変換して流す
@@ -121,15 +145,12 @@ public actor Transcriber {
         self.inputContinuation = inputContinuation
         try await analyzer.start(inputSequence: inputStream)
 
-        let results = transcriber.results
-        let origin = self.origin
+        let consume = self.consume
         let (stream, continuation) = AsyncStream<TranscriptPiece>.makeStream()
         self.piecesContinuation = continuation
         let task = Task {
             do {
-                for try await result in results {
-                    continuation.yield(Self.makePiece(from: result, origin: origin))
-                }
+                try await consume { continuation.yield($0) }
             } catch {
                 // results sequence ended with an error; record it so
                 // finish() can surface it, then end the stream.
@@ -237,10 +258,19 @@ public actor Transcriber {
     }
 
     public static func makePiece(from result: SpeechTranscriber.Result, origin: Date) -> TranscriptPiece {
-        let text = result.text
+        makePiece(text: result.text, range: result.range, isFinal: result.isFinal, origin: origin)
+    }
+
+    public static func makePiece(from result: DictationTranscriber.Result, origin: Date) -> TranscriptPiece {
+        makePiece(text: result.text, range: result.range, isFinal: result.isFinal, origin: origin)
+    }
+
+    private static func makePiece(
+        text: AttributedString, range: CMTimeRange, isFinal: Bool, origin: Date
+    ) -> TranscriptPiece {
         let originMS = Int64((origin.timeIntervalSince1970 * 1000).rounded())
-        let startMS = originMS + Int64((CMTimeGetSeconds(result.range.start) * 1000).rounded())
-        let endMS = originMS + Int64((CMTimeGetSeconds(result.range.end) * 1000).rounded())
+        let startMS = originMS + Int64((CMTimeGetSeconds(range.start) * 1000).rounded())
+        let endMS = originMS + Int64((CMTimeGetSeconds(range.end) * 1000).rounded())
 
         var confidences: [Double] = []
         var runs: [TranscriptRun] = []
@@ -271,7 +301,7 @@ public actor Transcriber {
             startMS: startMS,
             endMS: endMS,
             confidence: confidence,
-            isFinal: result.isFinal,
+            isFinal: isFinal,
             runs: runs
         )
     }

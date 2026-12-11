@@ -2,6 +2,7 @@ import ArgumentParser
 import AVFoundation
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 
 #if canImport(Speech)
 import Speech

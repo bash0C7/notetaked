@@ -3,6 +3,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 import Speech
 
 /// 文字起こしへ渡す入力。16kHz monoのFloat32を一定の長さずつ読み、文字起こしの入力形式へ変換する。
