@@ -23,7 +23,15 @@ public enum LiveSessionPipelineError: Error, Equatable {
 /// 渡された16kHz monoの音声を生音声（`.pcm` / `.meta.jsonl`）へ書き、同じ音声を`DualLiveTranscriber`へ流し、
 /// Sの確定（L1）を`timed.jsonl` / `live.txt`へ書き、合成（L2）の結果を同じ発話への改訂として書く。
 /// 合成の待ち行列は`SharedFusion`を他の収録と共有する。
-/// Macの`ServeSession`と違い、音声は生音声ファイルを読み直さずに直接受け取る
+/// Macの`ServeSession`と違い、音声は生音声ファイルを読み直さずに直接受け取る。
+///
+/// Macの`ServeSession` / `LiveTranscription`と同じ処理を、収録ごとのインスタンスとして持ち直している（統合は見送り）。
+/// 片方を直したらもう片方も確かめる。対応:
+/// - `acceptPrimary` ← `LiveTranscription.acceptPrimary`（発話の壁時計・音量・入力機器）と`ServeSession.handleFinal`（segの保存・`LiveFusion.register`・表示への送出）
+/// - `submitFusion` ← `LiveTranscription.accept`の`.candidatesReady`（候補の壁時計）と`ServeSession.submitFusion`
+/// - `handleFusion` ← `ServeSession.handleFusion`（収録中はL2の改訂、閉じた後は`applyRevisions`）
+/// - `stop` / `drainFusion` ← `ServeSession.finishRecording` / `drainFusion`（停止は合成を待たず、残りは裏で上限まで待つ）
+/// - 区切り（新しいpipelineへ差し替えて古い方を閉じる）は`Recorder.rotate`が行う ← `ServeSession.rotate`
 public actor LiveSessionPipeline {
     public struct Configuration: Sendable {
         public var prefix: String
@@ -102,6 +110,14 @@ public actor LiveSessionPipeline {
     private var drainTask: Task<Void, Never>?
     private var isFeeding = false
     private var lastReported: String?
+    /// 生音声を書けない状態が続いている。書けたら戻し、次の失敗でまた伝える
+    private var writeFailing = false
+    /// テストが生音声の書き込みの失敗を起こすための差し込み口。書き込みの直前に呼び、投げたら書けなかった扱いにする
+    var writeFault: (@Sendable () throws -> Void)?
+
+    func setWriteFault(_ fault: (@Sendable () throws -> Void)?) {
+        writeFault = fault
+    }
 
     public init(configuration: Configuration, transcriber: DualLiveTranscriber, fusion: SharedFusion) throws {
         let inputFormat = transcriber.inputFormat
@@ -160,9 +176,15 @@ public actor LiveSessionPipeline {
         defer { isFeeding = false }
         let first: Int64
         do {
+            try writeFault?()
             first = try writer.write(samples: samples, bufferStartMS: bufferStartMS)
+            writeFailing = false
         } catch {
-            report("生音声を書けません: \(error)")
+            // 書けなかった音声は文字起こしへも流さないので、収録が実質止まる。失敗が始まった時に1度だけ利用者へ伝える
+            if !writeFailing {
+                writeFailing = true
+                continuation.yield(.error("生音声を書けません。収録が止まっています: \(error)"))
+            }
             return nil
         }
         do {
@@ -258,7 +280,8 @@ public actor LiveSessionPipeline {
         guard !candidate.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if let writer { locator.timeline = writer.timeline }
         guard let location = locator.locate(startMS: candidate.startMS, endMS: candidate.endMS) else {
-            report("時刻の基準点が無いため発話を出せません: \(candidate.text)")
+            // 本文は端末の外へ出るlog（診断の取り出し）に残さない
+            report("時刻の基準点が無いため発話を出せません（\(candidate.text.count)文字、\(candidate.startMS)〜\(candidate.endMS)ms）")
             return
         }
         located[id] = location

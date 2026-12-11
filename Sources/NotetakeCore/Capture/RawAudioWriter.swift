@@ -75,10 +75,17 @@ public final class RawAudioWriter {
             throw error
         }
         writtenSamples += Int64(samples.count)
-        if let anchor { try append(.anchor(anchor)) }
-        if let device = pendingDevice {
-            pendingDevice = nil
-            try append(.device(sample: first, device: device))
+        // sampleは書けたがmetaを書けなかった時、anchorを出した記憶を残すと、以後anchorが付かず時刻が求まらなくなる。
+        // 書けなかった行は、次のbufferで付け直す
+        let device = pendingDevice
+        pendingDevice = nil
+        do {
+            if let anchor { try append(.anchor(anchor)) }
+            if let device { try append(.device(sample: first, device: device)) }
+        } catch {
+            anchorClock.reset()
+            if pendingDevice == nil { pendingDevice = device }
+            throw error
         }
         return first
     }

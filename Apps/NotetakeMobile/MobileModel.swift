@@ -22,12 +22,12 @@ final class MobileModel {
     var settings = MobileSettings()
 
     private(set) var isRecording = false
-    /// 今`utterances`が表している収録のprefix。停止の後も、次の収録が始まるまで残す
-    private var displayedPrefix: String?
+    /// ライブ表示の状態。閉じた収録の遅れた再送は、表示中の収録のprefixと照らして混ぜない
+    private var display = LiveDisplay()
     /// ライブ表示の発話。L1で出て、L2で文が変わった発話は同じidで上書きされる（`l1Text`が付く）
-    private(set) var utterances: [Utterance] = []
+    var utterances: [Utterance] { display.utterances }
     /// L0（暫定）の文。確定すると消える
-    private(set) var volatileText = ""
+    var volatileText: String { display.volatileText }
     /// `Documents`の収録（新しい順）
     private(set) var recordings: [RecordingEntry] = []
     /// WatchRelayが現在扱っているWatch session（=収録）の数。ContentViewに「Watch: N stream」で出す
@@ -471,8 +471,7 @@ final class MobileModel {
                     self.recordingStartedAtMS = Self.currentMS()
                 } else {
                     _ = await self.recorder.stop()
-                    await started.settled()
-                    self.refreshRecordings()
+                    self.settleInBackground(started)
                 }
             } catch {
                 self.isRecording = false
@@ -498,10 +497,18 @@ final class MobileModel {
             // マイクを閉じ終えてから、無音再生を再開する（audio sessionを奪い合わない）
             self.isMicBusy = false
             self.applyListeningDecision()
-            self.volatileText = ""
+            self.display.clearVolatile()
             self.refreshRecordings()
-            // 合成の残りの待ちは、停止の応答を遅らせないよう裏で行う。終わったら一覧を直す
-            await closed?.settled()
+            if let closed { self.settleInBackground(closed) }
+        }
+    }
+
+    /// 閉じた収録の合成の残りの待ちを、開始・区切り・停止の列（`lifecycleTask`）の外で行う。列の中で待つと、
+    /// 次の操作が最大で待ちの上限（5秒）塞がれる。遅れて届いた結果は、閉じた収録の記録へ足され、
+    /// 表示は収録のprefixが表示中のものと一致する時だけ上書きされる（`LiveDisplay`）
+    private func settleInBackground(_ pipeline: LiveSessionPipeline) {
+        Task { @MainActor in
+            await pipeline.settled()
             self.refreshRecordings()
         }
     }
@@ -519,8 +526,7 @@ final class MobileModel {
                     try await self.openPipeline(prefix: prefix, input: input, direction: direction)
                 }
                 self.refreshRecordings()
-                await result.closed.settled()
-                self.refreshRecordings()
+                self.settleInBackground(result.closed)
             } catch {
                 self.lastError = "収録の区切りに失敗しました: \(error.localizedDescription)"
             }
@@ -541,9 +547,7 @@ final class MobileModel {
         let pipeline = try await livePipeline.open(
             prefix: prefix, source: .mic, owner: settings.ownerName, deviceID: settings.deviceID,
             deviceName: settings.deviceName, input: input, locale: Self.locale, mode: liveMode, direction: direction)
-        displayedPrefix = prefix
-        utterances = []
-        volatileText = ""
+        display.begin(prefix: prefix)
         let events = pipeline.events
         let box = WeakBox(self)
         Task { @MainActor in
@@ -558,17 +562,11 @@ final class MobileModel {
     private func handle(_ event: LiveSessionEvent, prefix: String) {
         switch event {
         case .volatile(let text):
-            guard prefix == displayedPrefix else { return }
-            volatileText = text
+            display.setVolatile(text, prefix: prefix)
         case .utterance(let utterance):
-            // 閉じた収録の遅れた再送は、表示にもL0にも触れずに捨てる
-            guard LiveUtterances.accepts(utterance, displayedPrefix: displayedPrefix) else { return }
-            // 同じidの再送（L2で文が変わった）は、次の発話のL0を出している最中に届くので、L0を消さない
-            if !utterances.contains(where: { $0.id == utterance.id }) {
-                volatileText = ""
+            if display.apply(utterance) == .added {
                 lastTextAtMS = Self.currentMS()
             }
-            LiveUtterances.upsert(utterance, into: &utterances)
         case .log(let message):
             Diag.log("live: \(message)")
         case .error(let message):

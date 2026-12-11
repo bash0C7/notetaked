@@ -68,7 +68,8 @@ final class MobileStyleSessionTests: XCTestCase {
         prefix: String = "2026-12-11_153045-iphone", source: Source = .mic, platform: Platform = .ios,
         priority: FusionQueuePolicy.Priority = .mic, fusion: SharedFusion,
         drainTimeout: Duration = .seconds(5),
-        direction: (@Sendable (Int64, Int64) async -> Direction?)? = nil
+        direction: (@Sendable (Int64, Int64) async -> Direction?)? = nil,
+        prepareCapture: (URL) throws -> Void = { _ in }
     ) async throws -> Rig {
         let speech = ScriptedRecognizer()
         let dictation = ScriptedRecognizer()
@@ -78,6 +79,8 @@ final class MobileStyleSessionTests: XCTestCase {
             nowMS: { clock.now })
         let documents = root.appendingPathComponent("Documents", isDirectory: true)
         let captureDirectory = root.appendingPathComponent("capture/\(prefix)", isDirectory: true)
+        try FileManager.default.createDirectory(at: captureDirectory, withIntermediateDirectories: true)
+        try prepareCapture(captureDirectory)
         let pipeline = try LiveSessionPipeline(
             configuration: .init(
                 prefix: prefix, outputDirectory: documents, captureDirectory: captureDirectory, source: source,
@@ -264,6 +267,43 @@ final class MobileStyleSessionTests: XCTestCase {
         XCTAssertEqual(segment?.direction, direction)
         let meta = try MetaTailReader(url: rig.captureDirectory.appendingPathComponent("mic.meta.jsonl")).readNew()
         XCTAssertTrue(meta.contains(.direction(sample: 0, endSample: 16_000, direction: direction)))
+    }
+
+    func testAFailureToWriteRawAudioIsReportedOnceAsAnErrorAndNothingIsFedToTheRecognizer() async throws {
+        let rig = try await makeRig(fusion: SharedFusion(model: { nil }))
+        // 満杯のディスクの代わりに、書き込みの直前で失敗させる
+        await rig.pipeline.setWriteFault { throw CocoaError(.fileWriteOutOfSpace) }
+
+        let first = await rig.pipeline.feed(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000)
+        let second = await rig.pipeline.feed(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_001_000)
+        await rig.pipeline.stop()
+        await rig.pipeline.settled()
+
+        XCTAssertNil(first)
+        XCTAssertNil(second)
+        let fed = await rig.speech.fedFrames
+        XCTAssertEqual(fed, 0)
+        let errors = await rig.collector.events.compactMap { if case .error(let t) = $0 { t } else { nil } }
+        XCTAssertEqual(errors.count, 1, "失敗が続いても、始まった時に1度だけ: \(errors)")
+        XCTAssertTrue(errors.first?.contains("生音声を書けません") ?? false)
+    }
+
+    func testTheLogNeverCarriesTheUtteranceText() async throws {
+        let rig = try await makeRig(fusion: SharedFusion(model: { nil }))
+
+        // 音声を流す前に確定が届くと、時刻の基準点が無く発話を出せない
+        await rig.speech.emit("秘密の話", 0, 1_000, final: true)
+        await rig.dictation.emit("秘密の話", 0, 1_000, final: true)
+        let reported = await rig.collector.waitUntil { events in
+            events.contains { if case .log(let t) = $0 { t.contains("時刻の基準点") } else { false } }
+        }
+        await rig.pipeline.stop()
+        await rig.pipeline.settled()
+
+        XCTAssertTrue(reported)
+        let logs = await rig.collector.logs
+        XCTAssertFalse(logs.contains { $0.contains("秘密の話") }, "\(logs)")
+        XCTAssertTrue(logs.contains { $0.contains("4文字") })
     }
 
     func testAnInputDeviceChangeIsRecordedFromTheNextAudio() async throws {

@@ -379,3 +379,44 @@ private func prefixedUtterance(_ prefix: String?, id: UUID = UUID(), text: Strin
     let decoded = try JSONDecoder().decode(Utterance.self, from: JSONSerialization.data(withJSONObject: object))
     #expect(decoded.prefix == nil)
 }
+
+// ライブ表示の状態（LiveDisplay）。閉じた収録の後片付けが裏で続いても、表示へ混ざらない
+
+@Test func liveDisplayOverwritesTheShownUtteranceOfTheDisplayedRecordingEvenAfterItStopped() {
+    let id = UUID()
+    var display = LiveDisplay()
+    display.begin(prefix: "p1")
+    #expect(display.apply(prefixedUtterance("p1", id: id, text: "L1")) == .added)
+
+    // 停止の後も、表示が直前の収録のままなら、遅れて届いたL2は上書きする
+    #expect(display.apply(prefixedUtterance("p1", id: id, text: "L2")) == .replaced)
+    #expect(display.utterances.map(\.text) == ["L2"])
+}
+
+@Test func liveDisplayDropsALateResendOfAClosedRecordingOnceANewRecordingIsShown() {
+    let old = UUID()
+    var display = LiveDisplay()
+    display.begin(prefix: "p1")
+    display.apply(prefixedUtterance("p1", id: old, text: "L1"))
+    display.begin(prefix: "p2")
+    display.setVolatile("暫定", prefix: "p2")
+
+    #expect(display.apply(prefixedUtterance("p1", id: old, text: "L2")) == .rejected)
+    display.setVolatile("古い暫定", prefix: "p1")
+
+    #expect(display.utterances.isEmpty)
+    #expect(display.volatileText == "暫定")
+}
+
+@Test func liveDisplayKeepsTheVolatileTextWhenAnExistingUtteranceIsReplacedButClearsItForANewOne() {
+    let first = UUID()
+    var display = LiveDisplay()
+    display.begin(prefix: "p1")
+    display.apply(prefixedUtterance("p1", id: first, text: "L1"))
+    display.setVolatile("次の暫定", prefix: "p1")
+
+    #expect(display.apply(prefixedUtterance("p1", id: first, text: "L2")) == .replaced)
+    #expect(display.volatileText == "次の暫定")
+    #expect(display.apply(prefixedUtterance("p1", text: "次")) == .added)
+    #expect(display.volatileText == "")
+}
