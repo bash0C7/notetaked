@@ -109,6 +109,9 @@ public actor LiveSessionPipeline {
     private var forwardTask: Task<Void, Never>?
     private var drainTask: Task<Void, Never>?
     private var isFeeding = false
+    /// 文字起こしへ渡したsample番号の端。生音声を`rollback`で戻して同じ範囲を書き直しても、
+    /// 文字起こしへは二度渡さない（同じ範囲の重複で、同じ発話が二重に出ないように）
+    private var transcribedUpTo: Int64 = 0
     private var lastReported: String?
     /// 生音声を書けない状態が続いている。書けたら戻し、次の失敗でまた伝える
     private var writeFailing = false
@@ -194,13 +197,34 @@ public actor LiveSessionPipeline {
             }
             return nil
         }
+        // 書き直した範囲は渡し済みなので、まだ渡していない先の分だけを渡す
+        let skip = Int(max(0, min(Int64(samples.count), transcribedUpTo - first)))
+        transcribedUpTo = max(transcribedUpTo, first + Int64(samples.count))
+        guard skip < samples.count else { return first }
         do {
-            let converted = try converter.convert(try PCMBuffer.make(samples: samples, format: PCMBuffer.captureFormat()))
-            await transcriber.feed(converted, at: first)
+            let fresh = skip == 0 ? samples : Array(samples[skip...])
+            let converted = try converter.convert(try PCMBuffer.make(samples: fresh, format: PCMBuffer.captureFormat()))
+            await transcriber.feed(converted, at: first + Int64(skip))
         } catch {
             report("文字起こしへ音声を渡せません: \(error)")
         }
         return first
+    }
+
+    /// 生音声の今の位置。まとまり（Watchの小片など）を書く前に控える。収録中でなければnil
+    public func checkpoint() -> RawAudioCheckpoint? {
+        try? writer?.checkpoint()
+    }
+
+    /// `checkpoint`より後に書いた生音声を捨てて戻す（まとまりの途中で失敗した時、書き手が落ちて開き直した時）。
+    /// 失敗は伝える（戻せないと、続きの音声が二重になる）
+    public func rollback(to checkpoint: RawAudioCheckpoint) {
+        guard let writer else { return }
+        do {
+            try writer.rollback(to: checkpoint)
+        } catch {
+            continuation.yield(.error("生音声を書き直す位置へ戻せません: \(error)"))
+        }
     }
 
     /// 入力機器の変更。次に書く音声から、生音声のmetaへdevice行を足し、以後の発話の入力機器にする

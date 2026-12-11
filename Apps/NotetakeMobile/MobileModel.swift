@@ -133,6 +133,11 @@ final class MobileModel {
         let ingest = WatchRecordingIngest(
             configuration: .init(
                 stateURL: Self.applicationSupportDirectory().appendingPathComponent("watch-recordings.json"),
+                captureDirectory: { MobileRecordingStore.captureDirectory(prefix: $0) },
+                hasPendingChunks: { store.pendingSessions().contains($0) },
+                lateChunkAppended: { prefix in
+                    await MainActor.run { box.value?.watchLateChunkAppended(prefix: prefix) }
+                },
                 prefixTaken: { prefix in
                     let manager = FileManager.default
                     return manager.fileExists(atPath: captureRoot.appendingPathComponent(prefix).path)
@@ -254,6 +259,16 @@ final class MobileModel {
             Diag.log("watch live: \(message)")
         case .error(let message):
             lastError = message
+        }
+    }
+
+    /// 閉じたWatch収録の生音声へ、遅れて届いた小片を足した後。小片を含めて確定し直す。
+    /// 確定が動いている間は`refinalize`が受け付けないので、終わるのを待ってから頼む
+    private func watchLateChunkAppended(prefix: String) {
+        refreshRecordings()
+        Task { @MainActor in
+            while self.finalizer.isBusy(prefix) { try? await Task.sleep(for: .seconds(2)) }
+            self.finalizer.refinalize(prefix: prefix, speakers: nil)
         }
     }
 

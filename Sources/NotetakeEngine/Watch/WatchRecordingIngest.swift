@@ -44,6 +44,8 @@ public struct WatchRecordingState: Codable, Sendable, Equatable {
     public var deviceName: String
     public var owner: String
     public var assembly: WatchRecordingAssembly
+    /// 小片を1つ足し終えた時の生音声の位置。書き手が小片の途中で落ちても、ここまで戻してから続ける
+    public var rawCommit: RawAudioCheckpoint?
     public var closedAtMS: Int64?
     public var closeReason: WatchRecordingCloseReason?
 
@@ -64,6 +66,13 @@ public actor WatchRecordingIngest {
         /// 収録ごとの状態の保存先（JSON）
         public var stateURL: URL
         public var timeZone: TimeZone
+        /// 収録の生音声のdirectory（`<source>.pcm` / `.meta.jsonl`）。閉じた収録へ遅れて届いた小片を足すのに使う
+        public var captureDirectory: @Sendable (String) -> URL
+        /// その収録（Watchのsession id）の小片が、受け取り箱に未処理で残っているか（環境の事情で残した分を含む）。
+        /// 残っている間は、時間切れで閉じない
+        public var hasPendingChunks: @Sendable (String) -> Bool
+        /// 閉じた収録の生音声へ、遅れて届いた小片を足した時。呼び出し側は、その収録の確定し直しを始める
+        public var lateChunkAppended: @Sendable (String) async -> Void
         /// prefixが他で使われているか（出力の`<prefix>.*`や生音声のdirectoryがある）。状態に持つprefixとは別に調べる
         public var prefixTaken: @Sendable (String) -> Bool
         /// 収録のライブ処理を始める。`prefix`は決めたprefix、`chunk`はその収録で最初に届いた小片。
@@ -87,6 +96,9 @@ public actor WatchRecordingIngest {
 
         public init(
             stateURL: URL, timeZone: TimeZone = .current,
+            captureDirectory: @escaping @Sendable (String) -> URL,
+            hasPendingChunks: @escaping @Sendable (String) -> Bool = { _ in false },
+            lateChunkAppended: @escaping @Sendable (String) async -> Void = { _ in },
             prefixTaken: @escaping @Sendable (String) -> Bool = { _ in false },
             openLive: @escaping @Sendable (String, WatchChunkMetadata) async throws -> LiveSessionPipeline,
             closed: @escaping @Sendable (String, LiveSessionPipeline?, WatchRecordingCloseReason) async -> Void = { _, _, _ in },
@@ -99,6 +111,9 @@ public actor WatchRecordingIngest {
         ) {
             self.stateURL = stateURL
             self.timeZone = timeZone
+            self.captureDirectory = captureDirectory
+            self.hasPendingChunks = hasPendingChunks
+            self.lateChunkAppended = lateChunkAppended
             self.prefixTaken = prefixTaken
             self.openLive = openLive
             self.closed = closed
@@ -128,6 +143,8 @@ public actor WatchRecordingIngest {
     private let gate = AsyncGate()
     private var book: [String: WatchRecordingState]
     private var live: [String: Live] = [:]
+    /// ライブ処理を始められず、小片を残している収録。同じ失敗のlogを再試行のたびに出さないための印
+    private var retrying: Set<String> = []
 
     public init(configuration: Configuration) {
         self.configuration = configuration
@@ -169,13 +186,9 @@ public actor WatchRecordingIngest {
 
     private func ingestLocked(_ input: WatchChunkInput) async {
         let meta = input.chunk
-        var state = book[meta.session] ?? makeState(session: meta.session, first: meta)
-        if state.isClosed {
-            let reason = state.assembly.contains(index: meta.index) ? "重複" : "収録を閉じた後に届いた小片"
-            configuration.report(input.token, .discarded(reason))
-            return
-        }
-        if state.assembly.contains(index: meta.index) || live[meta.session]?.held[meta.index] != nil {
+        guard let key = await route(input) else { return }
+        var state = book[key] ?? makeState(session: key, first: meta)
+        if live[key]?.held[meta.index] != nil {
             configuration.report(input.token, .discarded("重複"))
             return
         }
@@ -185,42 +198,117 @@ public actor WatchRecordingIngest {
             state.deviceName = meta.deviceName
             state.owner = meta.owner
         }
-        book[meta.session] = state
+        book[key] = state
         save()
 
         let target: Live
         do {
-            target = try await liveFor(session: meta.session, first: meta)
+            target = try await liveFor(session: key, first: meta)
         } catch {
-            configuration.log("Watchの収録（\(state.prefix)）のライブ処理を始められません: \(error)")
+            if retrying.insert(key).inserted {
+                configuration.log("Watchの収録（\(state.prefix)）のライブ処理を始められません（小片は残して後で試し直します）: \(error)")
+            }
             configuration.report(input.token, .retryLater("\(error)"))
             return
         }
+        if retrying.remove(key) != nil { configuration.log("\(state.prefix): ライブ処理を始められました") }
 
         if meta.index < target.sequencer.nextIndex {
             // 飛ばした後で届いた小片。順番待ちには戻らないので、そのまま足す
-            await process(input, in: target)
+            await process(input, key: key, in: target)
         } else {
             target.held[meta.index] = input
             let result = target.sequencer.accept(meta, atMS: input.receivedAtMS)
             if !result.skipped.isEmpty {
                 configuration.log("\(state.prefix): 番号\(result.skipped)の小片を待たずに先へ進みます")
             }
-            await release(result.ready, in: target)
+            await release(result.ready, key: key, in: target)
         }
-        await settle(session: meta.session)
+        await settle(session: key)
     }
 
-    private func release(_ ready: [WatchChunkMetadata], in target: Live) async {
+    /// 小片を入れる収録の鍵を決める。重複なら捨て、閉じた収録へ遅れて届いた小片はここで足して、nilを返す。
+    /// 閉じた収録の生音声が残っていなければ、その小片は新しいWatchの収録（`<session>~late<n>`）として始める
+    private func route(_ input: WatchChunkInput) async -> String? {
+        let meta = input.chunk
+        var attempt = 0
+        while true {
+            let key = attempt == 0 ? meta.session : "\(meta.session)~late\(attempt)"
+            guard let state = book[key] else { return key }
+            if state.assembly.contains(index: meta.index) {
+                configuration.report(input.token, .discarded("重複"))
+                return nil
+            }
+            if !state.isClosed { return key }
+            let pcm = CaptureSessionPaths.pcmURL(
+                sessionDirectory: configuration.captureDirectory(state.prefix), source: .watch)
+            if FileManager.default.fileExists(atPath: pcm.path) {
+                await appendLate(input, key: key)
+                return nil
+            }
+            configuration.log(
+                "\(state.prefix): 閉じた後に小片\(meta.index)が届きましたが、生音声が残っていないため、新しいWatchの収録として保存します")
+            attempt += 1
+        }
+    }
+
+    /// 閉じた収録の生音声へ、遅れて届いた小片を足す。足せたら、呼び出し側がその収録を確定し直す
+    private func appendLate(_ input: WatchChunkInput, key: String) async {
+        let meta = input.chunk
+        guard var state = book[key] else { return }
+        let samples: [Float]
+        do {
+            samples = try WatchChunkAudio.samples(from: input.audioURL)
+        } catch {
+            configuration.log("小片\(meta.session)/\(meta.index)を読めません: \(error)")
+            configuration.report(input.token, .failed("\(error)"))
+            return
+        }
+        guard !samples.isEmpty else {
+            configuration.report(input.token, .discarded("空の小片"))
+            return
+        }
+        do {
+            let writer = try RawAudioWriter(directory: configuration.captureDirectory(state.prefix), source: .watch)
+            defer { writer.close() }
+            let before = try writer.checkpoint()
+            do {
+                var offset = 0
+                while offset < samples.count {
+                    let end = min(offset + configuration.sliceSamples, samples.count)
+                    let startMS = meta.startAtMS + CapturePCM.ms(forSamples: Int64(offset))
+                    try writer.write(samples: Array(samples[offset..<end]), bufferStartMS: startMS)
+                    offset = end
+                }
+            } catch {
+                try? writer.rollback(to: before)
+                throw error
+            }
+            state.rawCommit = try? writer.checkpoint()
+        } catch {
+            configuration.log("閉じた収録（\(state.prefix)）へ小片\(meta.index)の生音声を足せません: \(error)")
+            configuration.report(input.token, .failed("\(error)"))
+            return
+        }
+        state.assembly.accept(index: meta.index, atMS: configuration.nowMS())
+        book[key] = state
+        save()
+        configuration.log("\(state.prefix): 閉じた後に届いた小片\(meta.index)を生音声へ足しました（確定し直します）")
+        configuration.report(input.token, .processed)
+        await configuration.lateChunkAppended(state.prefix)
+    }
+
+    private func release(_ ready: [WatchChunkMetadata], key: String, in target: Live) async {
         for chunk in ready {
             guard let input = target.held.removeValue(forKey: chunk.index) else { continue }
-            await process(input, in: target)
+            await process(input, key: key, in: target)
         }
     }
 
     /// 小片1件を16kHz monoへ変換し、生音声へ足してライブの層へ流す。
-    /// 先頭から1秒ずつに分けるのは、1回のfeedを短く保ち、壁時計の起点を小片の開始時刻から積み上げるため
-    private func process(_ input: WatchChunkInput, in target: Live) async {
+    /// 先頭から1秒ずつに分けるのは、1回のfeedを短く保ち、壁時計の起点を小片の開始時刻から積み上げるため。
+    /// 小片の途中で失敗したら、書いた分を小片の先頭へ戻す（再試行で二重に足さない）
+    private func process(_ input: WatchChunkInput, key: String, in target: Live) async {
         let meta = input.chunk
         let samples: [Float]
         do {
@@ -232,10 +320,11 @@ public actor WatchRecordingIngest {
         }
         guard !samples.isEmpty else {
             // 空でも番号は届いたものとして数える（そろったかの判断が、空の小片で止まらないように）
-            markReceived(meta, receivedAtMS: input.receivedAtMS)
+            markReceived(meta, key: key, commit: nil)
             configuration.report(input.token, .discarded("空の小片"))
             return
         }
+        let before = await target.pipeline.checkpoint()
         var offset = 0
         while offset < samples.count {
             let end = min(offset + configuration.sliceSamples, samples.count)
@@ -243,19 +332,22 @@ public actor WatchRecordingIngest {
             guard await target.pipeline.feed(samples: Array(samples[offset..<end]), bufferStartMS: startMS) != nil
             else {
                 configuration.log("小片\(meta.session)/\(meta.index)の生音声を書けません")
+                if let before { await target.pipeline.rollback(to: before) }
                 configuration.report(input.token, .failed("生音声を書けません"))
                 return
             }
             offset = end
         }
-        markReceived(meta, receivedAtMS: input.receivedAtMS)
+        markReceived(meta, key: key, commit: await target.pipeline.checkpoint())
         configuration.report(input.token, .processed)
     }
 
-    private func markReceived(_ meta: WatchChunkMetadata, receivedAtMS: Int64) {
-        guard var state = book[meta.session] else { return }
-        state.assembly.accept(index: meta.index, atMS: receivedAtMS)
-        book[meta.session] = state
+    private func markReceived(_ meta: WatchChunkMetadata, key: String, commit: RawAudioCheckpoint?) {
+        guard var state = book[key] else { return }
+        // 時間切れの起点は、受け取った時刻でなく処理した時刻（受け取り箱に溜まっていた小片を遅れて処理しても、早く閉じない）
+        state.assembly.accept(index: meta.index, atMS: configuration.nowMS())
+        if let commit { state.rawCommit = commit }
+        book[key] = state
         save()
     }
 
@@ -275,7 +367,7 @@ public actor WatchRecordingIngest {
         for session in Array(book.keys).sorted() {
             guard let state = book[session], !state.isClosed else { continue }
             if let target = live[session] {
-                await release(target.sequencer.tick(atMS: nowMS).ready, in: target)
+                await release(target.sequencer.tick(atMS: nowMS).ready, key: session, in: target)
             }
             await settle(session: session)
         }
@@ -296,7 +388,10 @@ public actor WatchRecordingIngest {
         case .complete:
             await close(session: session, reason: .complete)
         case .timedOut:
-            if let target = live[session] { await release(target.sequencer.flush(), in: target) }
+            // 受け取り箱に小片が残っている間は、まだ届いていないものとして閉じない
+            // （環境の事情で処理を待っている小片を、閉じた後の遅れた小片にしないため）
+            if configuration.hasPendingChunks(Self.watchSession(of: session)) { return }
+            if let target = live[session] { await release(target.sequencer.flush(), key: session, in: target) }
             await close(session: session, reason: .timedOut)
         }
     }
@@ -327,7 +422,10 @@ public actor WatchRecordingIngest {
         if let existing = live[session] { return existing }
         guard let state = book[session] else { throw WatchRecordingIngestError.unknownSession(session) }
         let pipeline = try await configuration.openLive(state.prefix, first)
-        let next = (state.assembly.orderedIndexes.last ?? -1) + 1
+        // 前のprocessが小片の途中で落ちていたら、書きかけの音声を、足し終えた位置まで戻す
+        if let commit = state.rawCommit { await pipeline.rollback(to: commit) }
+        // 閉じた収録から分かれた収録（`~late`）は、途中の番号から始まるので、最初に届いた小片の番号から流す
+        let next = state.assembly.orderedIndexes.last.map { $0 + 1 } ?? (session.contains("~") ? first.index : 0)
         let created = Live(
             pipeline: pipeline,
             sequencer: WatchChunkSequencer(
@@ -348,6 +446,11 @@ public actor WatchRecordingIngest {
             owner: first?.owner ?? "", assembly: WatchRecordingAssembly())
         book[session] = state
         return state
+    }
+
+    /// 状態の鍵（`<session>`か`<session>~late<n>`）から、Watch側のsession id
+    private static func watchSession(of key: String) -> String {
+        String(key.prefix { $0 != "~" })
     }
 
     private func save() {

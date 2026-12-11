@@ -59,6 +59,34 @@ final class WatchRecordingIngestTests: XCTestCase {
         }
     }
 
+    /// 受け取り箱に未処理の小片が残っているか、の偽
+    private final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var isSet: Bool { lock.withLock { value } }
+        func set(_ newValue: Bool) { lock.withLock { value = newValue } }
+    }
+
+    /// 生音声の書き込みを、数えて失敗させる偽（`LiveSessionPipeline.setWriteFault`へ渡す）
+    private final class WriteFault: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls = 0
+        private var failAt: Int?
+        func arm(failingOnCall call: Int) { lock.withLock { calls = 0; failAt = call } }
+        func disarm() { lock.withLock { failAt = nil } }
+        func check() throws {
+            try lock.withLock {
+                calls += 1
+                if calls == failAt { throw CocoaError(.fileWriteOutOfSpace) }
+            }
+        }
+    }
+
+    private actor LateAppends {
+        private(set) var prefixes: [String] = []
+        func record(_ prefix: String) { prefixes.append(prefix) }
+    }
+
     private final class Clock: @unchecked Sendable {
         private let lock = NSLock()
         private var value: Int64
@@ -74,6 +102,9 @@ final class WatchRecordingIngestTests: XCTestCase {
         let recognizers: Recognizers
         let clock: Clock
         let logs: LogBox
+        let pending: Flag
+        let fault: WriteFault
+        let late: LateAppends
     }
 
     private final class LogBox: @unchecked Sendable {
@@ -85,8 +116,9 @@ final class WatchRecordingIngestTests: XCTestCase {
 
     private func makeRig(
         fusion: SharedFusion = SharedFusion(model: { nil }), clock: Clock? = nil,
-        failOpen: (@Sendable () -> Bool)? = nil
+        failOpen: (@Sendable () -> Bool)? = nil, pending: Flag = Flag(), fault: WriteFault = WriteFault()
     ) -> Rig {
+        let late = LateAppends()
         let outcomes = Outcomes()
         let closings = Closings()
         let recognizers = Recognizers()
@@ -97,6 +129,9 @@ final class WatchRecordingIngestTests: XCTestCase {
         struct OpenFailure: Error {}
         let configuration = WatchRecordingIngest.Configuration(
             stateURL: stateURL, timeZone: TimeZone(identifier: "Asia/Tokyo")!,
+            captureDirectory: { root.appendingPathComponent("capture/\($0)", isDirectory: true) },
+            hasPendingChunks: { _ in pending.isSet },
+            lateChunkAppended: { await late.record($0) },
             prefixTaken: { FileManager.default.fileExists(atPath: root.appendingPathComponent("capture/\($0)").path) },
             openLive: { prefix, chunk in
                 if failOpen?() == true { throw OpenFailure() }
@@ -114,6 +149,7 @@ final class WatchRecordingIngestTests: XCTestCase {
                         input: InputDevice(name: "Apple Watch", uid: chunk.device, spatial: false)),
                     transcriber: transcriber, fusion: fusion)
                 try await pipeline.begin()
+                await pipeline.setWriteFault { try fault.check() }
                 await recognizers.add(pipeline, speech: speech, dictation: dictation)
                 return pipeline
             },
@@ -123,7 +159,7 @@ final class WatchRecordingIngestTests: XCTestCase {
             nowMS: { clock.now })
         return Rig(
             ingest: WatchRecordingIngest(configuration: configuration), outcomes: outcomes, closings: closings,
-            recognizers: recognizers, clock: clock, logs: logs)
+            recognizers: recognizers, clock: clock, logs: logs, pending: pending, fault: fault, late: late)
     }
 
     private func fixtureURL(_ index: Int) throws -> URL {
@@ -327,6 +363,7 @@ final class WatchRecordingIngestTests: XCTestCase {
         // 小片1は来ない。小片2は番号が飛んでいるので保留される
         await rig.ingest.ingest(try input(2, startAtMS: startMS + 4_600, receivedAtMS: clock.now))
 
+        // 小片2は番号が飛んでいるので、2分待っても小片1が来なければ飛ばして足される（この時刻が最後の小片の処理）
         clock.set(startMS + 60_000 + WatchRecordingAssembly.timeoutMS - 1)
         await rig.ingest.tick()
         var closings = await rig.closings.items
@@ -334,7 +371,7 @@ final class WatchRecordingIngestTests: XCTestCase {
         let open = await rig.ingest.openPrefixes()
         XCTAssertEqual(open, [prefix])
 
-        clock.set(startMS + 60_000 + WatchRecordingAssembly.timeoutMS)
+        clock.set(clock.now + WatchRecordingAssembly.timeoutMS)
         await rig.ingest.tick()
 
         closings = await rig.closings.items
@@ -346,7 +383,7 @@ final class WatchRecordingIngestTests: XCTestCase {
         if case .sessionEnd = try records(prefix).last {} else { XCTFail("session_endが最後に無い") }
     }
 
-    func testAChunkThatArrivesAfterTheRecordingClosedIsDiscarded() async throws {
+    func testAChunkThatArrivesAfterTheRecordingClosedIsAppendedToItsRawAudioAndTheRecordingIsFinalizedAgain() async throws {
         let clock = Clock(startMS + 60_000)
         let rig = makeRig(clock: clock)
         await rig.ingest.ingest(try input(0, startAtMS: startMS, receivedAtMS: clock.now))
@@ -357,8 +394,151 @@ final class WatchRecordingIngestTests: XCTestCase {
 
         _ = await waitForOutcomes(rig, ["late"])
         let outcomes = await rig.outcomes.byToken
-        XCTAssertEqual(outcomes["late"], .discarded("収録を閉じた後に届いた小片"))
-        XCTAssertEqual(try pcm(prefix).count, try sampleCount(0))
+        XCTAssertEqual(outcomes["late"], .processed)
+        XCTAssertEqual(try pcm(prefix).count, try sampleCount(0) + sampleCount(1))
+        let appended = await rig.late.prefixes
+        XCTAssertEqual(appended, [prefix], "その収録の確定し直しを頼む")
+        let state = await rig.ingest.state(session: session)
+        XCTAssertEqual(state?.assembly.orderedIndexes, [0, 1])
+        XCTAssertTrue(state?.isClosed ?? false)
+        XCTAssertFalse(rig.logs.all.isEmpty)
+
+        // 同じ小片がもう一度届いても、足さない
+        await rig.ingest.ingest(try input(1, startAtMS: startMS + 2_300, token: "dup"))
+        _ = await waitForOutcomes(rig, ["dup"])
+        let again = await rig.outcomes.byToken
+        XCTAssertEqual(again["dup"], .discarded("重複"))
+        XCTAssertEqual(try pcm(prefix).count, try sampleCount(0) + sampleCount(1))
+    }
+
+    func testAChunkThatArrivesAfterTheRawAudioWasDeletedStartsANewWatchRecording() async throws {
+        let clock = Clock(startMS + 60_000)
+        let rig = makeRig(clock: clock)
+        await rig.ingest.ingest(try input(0, startAtMS: startMS, receivedAtMS: clock.now))
+        clock.set(startMS + 60_000 + WatchRecordingAssembly.timeoutMS)
+        await rig.ingest.tick()
+        // 7日の削除で、生音声が既に無い
+        try FileManager.default.removeItem(at: captureDirectory(prefix))
+
+        let lateStartMS = startMS + 2_300
+        await rig.ingest.ingest(try input(1, startAtMS: lateStartMS, token: "late"))
+
+        _ = await waitForOutcomes(rig, ["late"])
+        let outcomes = await rig.outcomes.byToken
+        XCTAssertEqual(outcomes["late"], .processed)
+        let appended = await rig.late.prefixes
+        XCTAssertTrue(appended.isEmpty, "確定し直す生音声が無い")
+        let newPrefix = "2026-12-11_153047-watch"
+        XCTAssertEqual(try pcm(newPrefix).count, try sampleCount(1))
+        let opened = await rig.recognizers.openCount
+        XCTAssertEqual(opened, 2, "新しい収録のライブ処理を開く")
+        let open = await rig.ingest.openPrefixes()
+        XCTAssertEqual(open, [newPrefix])
+        XCTAssertTrue(rig.logs.all.contains { $0.contains("新しいWatchの収録として保存") }, "\(rig.logs.all)")
+    }
+
+    // MARK: - 30分の起点と、処理待ちの小片
+
+    func testChunksReceivedLongAgoAndProcessedNowDoNotCloseTheRecordingEarly() async throws {
+        let clock = Clock(startMS + 3 * 3_600_000)  // 受け取ってから3時間後に処理する
+        let rig = makeRig(clock: clock)
+        await rig.ingest.ingest(try input(0, startAtMS: startMS, receivedAtMS: startMS + 3_000))
+        await rig.ingest.ingest(try input(1, startAtMS: startMS + 2_300, receivedAtMS: startMS + 5_000))
+        await rig.ingest.tick()
+
+        var closings = await rig.closings.items
+        XCTAssertTrue(closings.isEmpty, "30分の起点は、最後に小片を処理した時刻")
+        let open = await rig.ingest.openPrefixes()
+        XCTAssertEqual(open, [prefix])
+
+        clock.set(clock.now + WatchRecordingAssembly.timeoutMS)
+        await rig.ingest.tick()
+        closings = await rig.closings.items
+        XCTAssertEqual(closings.map(\.reason), [.timedOut])
+    }
+
+    func testItDoesNotCloseWhileChunksOfTheRecordingAreStillWaitingInTheInbox() async throws {
+        let clock = Clock(startMS + 60_000)
+        let pending = Flag()
+        let rig = makeRig(clock: clock, pending: pending)
+        await rig.ingest.ingest(try input(0, startAtMS: startMS, receivedAtMS: clock.now))
+        // 終わりの印が先に届き、小片1はライブ処理を始められず受け取り箱に残っている
+        await rig.ingest.receive(end: WatchRecordingEnd(session: session, lastIndex: 1, device: "watch-abc"))
+        pending.set(true)
+
+        clock.set(startMS + 60_000 + 2 * WatchRecordingAssembly.timeoutMS)
+        await rig.ingest.tick()
+        var closings = await rig.closings.items
+        XCTAssertTrue(closings.isEmpty, "受け取り箱に残る小片がある間は閉じない")
+
+        pending.set(false)
+        await rig.ingest.ingest(try input(1, startAtMS: startMS + 2_300, receivedAtMS: startMS + 5_000))
+        closings = await rig.closings.items
+        XCTAssertEqual(closings.map(\.reason), [.complete], "残っていた小片を処理して、そろって閉じる")
+        XCTAssertEqual(try pcm(prefix).count, try sampleCount(0) + sampleCount(1))
+    }
+
+    // MARK: - 小片の途中の失敗
+
+    func testAChunkThatFailsHalfWayIsNotAppendedTwiceWhenItIsProcessedAgain() async throws {
+        let fault = WriteFault()
+        let rig = makeRig(fault: fault)
+        // 小片は3つに分かれて書かれる（1秒ずつ）。2つ目で失敗させる
+        fault.arm(failingOnCall: 2)
+        await rig.ingest.ingest(try input(0, startAtMS: startMS, token: "first"))
+
+        _ = await waitForOutcomes(rig, ["first"])
+        var outcomes = await rig.outcomes.byToken
+        guard case .failed = outcomes["first"] else { return XCTFail("\(String(describing: outcomes["first"]))") }
+        XCTAssertEqual(try pcm(prefix).count, 0, "途中まで書いた分は、小片の先頭へ戻す")
+
+        fault.disarm()
+        await rig.ingest.ingest(try input(0, startAtMS: startMS, token: "retry"))
+
+        _ = await waitForOutcomes(rig, ["retry"])
+        outcomes = await rig.outcomes.byToken
+        XCTAssertEqual(outcomes["retry"], .processed)
+        XCTAssertEqual(try pcm(prefix).count, try sampleCount(0), "再処理しても、1回分だけ")
+        let meta = try MetaTailReader(url: captureDirectory(prefix).appendingPathComponent("watch.meta.jsonl")).readNew()
+        XCTAssertEqual(meta.filter { if case .anchor = $0 { true } else { false } }.count, 1)
+        // ライブの層へは、書き直した範囲を二度渡さない
+        let speech = await rig.recognizers.speech[0]
+        let fed = await speech.fedFrames
+        XCTAssertEqual(fed, try sampleCount(0))
+    }
+
+    func testHalfWrittenAudioLeftByAProcessThatDiedIsDroppedBeforeTheNextChunk() async throws {
+        let first = makeRig()
+        await first.ingest.ingest(try input(0, startAtMS: startMS))
+        let pipeline = await first.recognizers.pipelines[0]
+        await pipeline.abort()
+        // 小片1の途中まで書いて、processが落ちた（足し終えた記録が無い）状況
+        let pcmURL = captureDirectory(prefix).appendingPathComponent("watch.pcm")
+        let handle = try FileHandle(forWritingTo: pcmURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: CapturePCM.encode([Float](repeating: 0.3, count: 5_000)))
+        try handle.close()
+
+        let second = makeRig()
+        await second.ingest.ingest(try input(1, startAtMS: startMS + 2_300))
+
+        XCTAssertEqual(try pcm(prefix).count, try sampleCount(0) + sampleCount(1))
+    }
+
+    // MARK: - logの間引き
+
+    func testTheRetryLogIsWrittenOnceAndOnTheRecoveryOnly() async throws {
+        let failing = Clock(1)
+        let rig = makeRig(failOpen: { failing.now == 1 })
+        await rig.ingest.ingest(try input(0, startAtMS: startMS, token: "a"))
+        await rig.ingest.ingest(try input(0, startAtMS: startMS, token: "b"))
+        await rig.ingest.ingest(try input(0, startAtMS: startMS, token: "c"))
+        XCTAssertEqual(rig.logs.all.filter { $0.contains("始められません") }.count, 1, "\(rig.logs.all)")
+
+        failing.set(2)
+        await rig.ingest.ingest(try input(0, startAtMS: startMS, token: "d"))
+        XCTAssertEqual(rig.logs.all.filter { $0.contains("始められました") }.count, 1, "\(rig.logs.all)")
+        XCTAssertEqual(rig.logs.all.filter { $0.contains("始められません") }.count, 1)
     }
 
     // MARK: - 再起動

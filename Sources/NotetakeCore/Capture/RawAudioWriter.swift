@@ -7,6 +7,8 @@ import Foundation
 public final class RawAudioWriter {
     private let pcm: FileHandle
     private let meta: FileHandle
+    private let directory: URL
+    private let source: Source
     private var anchorClock = AnchorClock()
     private var pendingDevice: InputDevice?
 
@@ -47,6 +49,8 @@ public final class RawAudioWriter {
         }
         self.pcm = pcm
         self.meta = meta
+        self.directory = directory
+        self.source = source
     }
 
     deinit {
@@ -100,6 +104,32 @@ public final class RawAudioWriter {
         try append(.state(sample: writtenSamples, ms: ms, state: state, reason: reason))
     }
 
+    /// 書き込み済みの位置（pcmのsample数とmetaのbyte数）。小片のようなまとまりを書く前に控え、
+    /// 途中で失敗した時・書き手が落ちた後に、まとまりの先頭へ`rollback`で戻すのに使う
+    public func checkpoint() throws -> RawAudioCheckpoint {
+        RawAudioCheckpoint(samples: writtenSamples, metaBytes: try meta.offset())
+    }
+
+    /// `checkpoint`より後に書いたsampleとmetaの行を捨てる。既に`checkpoint`以前しか無ければ何もしない。
+    /// 次に書くbufferには、必ずanchorを付け直す
+    public func rollback(to checkpoint: RawAudioCheckpoint) throws {
+        let pcmBytes = UInt64(checkpoint.samples) * UInt64(CapturePCM.bytesPerSample)
+        if try pcm.seekToEnd() > pcmBytes {
+            try pcm.truncate(atOffset: pcmBytes)
+            try pcm.seekToEnd()
+        }
+        writtenSamples = min(writtenSamples, checkpoint.samples)
+        if try meta.seekToEnd() > checkpoint.metaBytes {
+            try meta.truncate(atOffset: checkpoint.metaBytes)
+            try meta.seekToEnd()
+        }
+        anchorClock.reset()
+        pendingDevice = nil
+        // 捨てた行を、時刻対応から外す
+        let url = CaptureSessionPaths.metaURL(sessionDirectory: directory, source: source)
+        timeline = CaptureTimeline(lines: try MetaTailReader(url: url).readNew())
+    }
+
     public func close() {
         try? pcm.close()
         try? meta.close()
@@ -108,5 +138,16 @@ public final class RawAudioWriter {
     private func append(_ line: CaptureMetaLine) throws {
         try meta.write(contentsOf: Data((try line.encodedLine() + "\n").utf8))
         timeline.apply(line)
+    }
+}
+
+/// `RawAudioWriter`の書き込み済みの位置。書き手が落ちても戻れるよう、保存できる形にしてある
+public struct RawAudioCheckpoint: Codable, Sendable, Equatable {
+    public var samples: Int64
+    public var metaBytes: UInt64
+
+    public init(samples: Int64, metaBytes: UInt64) {
+        self.samples = samples
+        self.metaBytes = metaBytes
     }
 }

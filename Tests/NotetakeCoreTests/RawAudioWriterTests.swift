@@ -90,3 +90,60 @@ private let device = InputDevice(name: "iPhoneのマイク", uid: "iphone", spat
     #expect(start == 2)
     #expect(CapturePCM.decode(try Data(contentsOf: pcm)) == [0.1, 0.2, 0.3])
 }
+
+@Test func rollbackDropsTheSamplesAndMetaLinesWrittenAfterTheCheckpointAndReanchorsTheNextWrite() throws {
+    let directory = try makeDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let writer = try RawAudioWriter(directory: directory, source: .watch)
+    try writer.write(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000)
+    let checkpoint = try writer.checkpoint()
+
+    // 小片の途中で失敗した、という状況: 先に書けた分だけが残る
+    try writer.write(samples: [Float](repeating: 0.2, count: 8_000), bufferStartMS: 2_000_000)
+    try writer.rollback(to: checkpoint)
+
+    #expect(writer.writtenSamples == 16_000)
+    #expect(writer.timeline.anchors == [CaptureAnchor(sample: 0, ms: 1_000_000)])
+    // やり直して書くと、同じ位置から始まり、anchorも付け直される
+    let again = try writer.write(samples: [Float](repeating: 0.2, count: 8_000), bufferStartMS: 2_000_000)
+    writer.close()
+
+    #expect(again == 16_000)
+    let pcm = try Data(contentsOf: CaptureSessionPaths.pcmURL(sessionDirectory: directory, source: .watch))
+    #expect(CapturePCM.decode(pcm).count == 24_000)
+    let lines = try metaLines(directory, source: .watch)
+    #expect(lines == [.anchor(CaptureAnchor(sample: 0, ms: 1_000_000)), .anchor(CaptureAnchor(sample: 16_000, ms: 2_000_000))])
+}
+
+@Test func aCheckpointSavedBeforeACrashRollsBackAReopenedWriter() throws {
+    let directory = try makeDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let first = try RawAudioWriter(directory: directory, source: .watch)
+    try first.write(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000)
+    let saved = try first.checkpoint()
+    try first.write(samples: [Float](repeating: 0.2, count: 4_000), bufferStartMS: 5_000_000)
+    first.close()
+
+    // 書き手が落ちて、開き直す（途中まで書いた分が残っている）
+    let reopened = try RawAudioWriter(directory: directory, source: .watch)
+    #expect(reopened.writtenSamples == 20_000)
+    try reopened.rollback(to: saved)
+    reopened.close()
+
+    let pcm = try Data(contentsOf: CaptureSessionPaths.pcmURL(sessionDirectory: directory, source: .watch))
+    #expect(CapturePCM.decode(pcm).count == 16_000)
+    #expect(try metaLines(directory, source: .watch) == [.anchor(CaptureAnchor(sample: 0, ms: 1_000_000))])
+}
+
+@Test func rollbackToTheCurrentPositionChangesNothing() throws {
+    let directory = try makeDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let writer = try RawAudioWriter(directory: directory, source: .watch)
+    try writer.write(samples: [0.1, 0.2], bufferStartMS: 1_000)
+    let checkpoint = try writer.checkpoint()
+    try writer.rollback(to: checkpoint)
+    writer.close()
+
+    let pcm = try Data(contentsOf: CaptureSessionPaths.pcmURL(sessionDirectory: directory, source: .watch))
+    #expect(CapturePCM.decode(pcm) == [0.1, 0.2])
+}
