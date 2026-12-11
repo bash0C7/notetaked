@@ -84,6 +84,10 @@ final class WatchRecorder: NSObject {
     @ObservationIgnored private var retriedNames: Set<String> = []
     /// 活性化の前に閉じた小片。活性化の後に送る
     @ObservationIgnored private var deferredTransfers: [(url: URL, metadata: WatchChunkMetadata)] = []
+    /// 終わりの印のfile名。送る前の（活性化待ち・転送中の）ものを、`recoverEndMarks`が二重に送らないために持つ
+    @ObservationIgnored private var pendingEndNames: Set<String> = []
+    /// 活性化の前に停止した収録の、終わりの印。活性化の後に送る
+    @ObservationIgnored private var deferredEndMarks: [(url: URL, end: WatchRecordingEnd)] = []
     @ObservationIgnored private var transferWatcher: Task<Void, Never>?
     @ObservationIgnored private var wakeGate = WatchWakeGate()
     /// 最後に閉じた小片。到達できるようになった時の合図に使う
@@ -275,6 +279,7 @@ final class WatchRecorder: NSObject {
         self.writer = nil
         let feedTask = self.feedTask
         self.feedTask = nil
+        let endingSessionID = currentSessionID
         drainingSessionID = currentSessionID
         currentSessionID = nil
 
@@ -284,6 +289,10 @@ final class WatchRecorder: NSObject {
             await feedTask?.value
             if let metadata = await writer?.finish(isFinal: isFinal) {
                 self?.chunkClosed(metadata)
+            }
+            // 利用者の停止と自動停止だけが収録の終わり。止まり（halted）は小片の続きが来るかもしれないので印を送らない
+            if isFinal, let endingSessionID {
+                self?.sendEndMark(session: endingSessionID)
             }
             self?.drainingSessionID = nil
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
@@ -553,11 +562,79 @@ final class WatchRecorder: NSObject {
         transfers[name] = WCSession.default.transferFile(fileURL, metadata: metadata.metadata)
     }
 
+    /// 収録の終わりの印を、小片と同じ`transferFile`の待ち行列で送る。最後に閉じた小片の番号を載せる。
+    /// iPhoneが近くに無い間は、印も小片と同じく手元に残り、後でまとめて届く。小片が1つも閉じていなければ送らない
+    private func sendEndMark(session: String) {
+        guard let last = lastClosedChunk, last.session == session else { return }
+        let end = WatchRecordingEnd(session: session, lastIndex: last.index, device: last.device)
+        let url = Self.chunksDirectory().appendingPathComponent(end.fileName)
+        do {
+            try FileManager.default.createDirectory(at: Self.chunksDirectory(), withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: end.metadata, options: [.sortedKeys]).write(
+                to: url, options: .atomic)
+        } catch {
+            lastError = "終わりの印を書けません: \(error.localizedDescription)"
+            return
+        }
+        queueEndMark(fileURL: url, end: end)
+    }
+
+    private func queueEndMark(fileURL: URL, end: WatchRecordingEnd) {
+        guard WCSession.isSupported() else { return }
+        pendingEndNames.insert(fileURL.lastPathComponent)
+        guard WCSession.default.activationState == .activated else {
+            deferredEndMarks.append((fileURL, end))
+            return
+        }
+        WCSession.default.transferFile(fileURL, metadata: end.metadata)
+    }
+
+    /// 終わりの印の転送の完了。成功なら消す。失敗なら残し、次の`recoverEndMarks`が送り直す
+    fileprivate func endMarkTransferDidFinish(fileURL: URL, failure: String?) {
+        pendingEndNames.remove(fileURL.lastPathComponent)
+        guard failure == nil else {
+            lastError = "終わりの印の転送に失敗しました: \(failure ?? "")"
+            return
+        }
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    /// 送り切れなかった終わりの印（アプリが落ちた・転送が失敗した）を、転送中でないものだけ送り直す。
+    /// 録音中のsessionの印は無い（印は停止の後にしか作らない）
+    private func recoverEndMarks() {
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        var inFlight = pendingEndNames
+        for transfer in WCSession.default.outstandingFileTransfers
+        where WatchTransferKind.of(transfer.file.metadata ?? [:]) == .end {
+            inFlight.insert(transfer.file.fileURL.lastPathComponent)
+        }
+        let directory = Self.chunksDirectory()
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        for name in names where name.hasSuffix(".endmark") && !inFlight.contains(name) {
+            let url = directory.appendingPathComponent(name)
+            guard
+                let data = try? Data(contentsOf: url),
+                let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                let end = WatchRecordingEnd(metadata: object)
+            else {
+                try? FileManager.default.removeItem(at: url)
+                continue
+            }
+            queueEndMark(fileURL: url, end: end)
+        }
+    }
+
     private func flushDeferredTransfers() {
         let queued = deferredTransfers
         deferredTransfers = []
         for item in queued where FileManager.default.fileExists(atPath: item.url.path) {
             queueTransfer(fileURL: item.url, metadata: item.metadata)
+        }
+        let ends = deferredEndMarks
+        deferredEndMarks = []
+        for item in ends where FileManager.default.fileExists(atPath: item.url.path) {
+            pendingEndNames.remove(item.url.lastPathComponent)
+            queueEndMark(fileURL: item.url, end: item.end)
         }
     }
 
@@ -586,6 +663,7 @@ final class WatchRecorder: NSObject {
             FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
         }
         transfers = transfers.filter { pendingNames.contains($0.key) }
+        recoverEndMarks()
     }
 
     /// `didFinish`が来ない不具合への備え。送った転送の`progress`が完了なら、成功と同じ後始末をする
@@ -794,6 +872,10 @@ extension WatchRecorder: WCSessionDelegate {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.recordTransferResult(session: nil, index: nil, failure: failure)
+            }
+        case .end:
+            Task { @MainActor [weak self] in
+                self?.endMarkTransferDidFinish(fileURL: url, failure: failure)
             }
         case .chunk:
             Task { @MainActor [weak self] in

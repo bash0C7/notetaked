@@ -9,7 +9,7 @@ public enum WatchRecordingState: String, Codable, Sendable, Equatable {
     }
 }
 
-/// 小片1つ分のレベル。iPhoneが集計してMacへ中継する
+/// 小片1つ分のレベル。iPhoneが小片の受領記録から集計する
 public struct WatchChunkLevel: Codable, Sendable, Equatable {
     public var index: Int
     public var startAtMS: Int64
@@ -34,7 +34,7 @@ public struct WatchChunkLevel: Codable, Sendable, Equatable {
     }
 }
 
-/// iPhoneが組み立て、Macへ`watch_status`で送るWatchの状態。JSONはsnake_caseで`nil`の項目は出さない
+/// iPhoneが組み立てる、Watchの状態（画面に出し、診断用に保存する）。JSONはsnake_caseで`nil`の項目は出さない
 public struct WatchStatusSnapshot: Codable, Sendable, Equatable {
     /// `levels`の最大件数（新しい順。20秒の小片で30分）
     public static let maxLevels = 90

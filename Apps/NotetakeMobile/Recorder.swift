@@ -92,8 +92,11 @@ actor Recorder {
     }
 
     /// マイクを開いて収録を始める。`makePipeline`は、開いた入力機器と方位の口を受け取り、始め終えた
-    /// `LiveSessionPipeline`を返す（失敗したら投げる）。戻り値は始めたpipeline
+    /// `LiveSessionPipeline`を返す（失敗したら投げる）。戻り値は始めたpipeline。
+    /// `mixWithOthers`は、Watch受信モードの無音再生が動いている時に真にする。`AVCaptureSession`が組むaudio session
+    /// （PlayAndRecord）を、無音再生を止めずに両立させる（理由は`WatchListener`）
     func start(
+        mixWithOthers: Bool = false,
         makePipeline: @Sendable (InputDevice, @escaping @Sendable (Int64, Int64) async -> Direction?) async throws
             -> LiveSessionPipeline,
         onLevel: @escaping @Sendable (Int64, Double) -> Void
@@ -127,6 +130,10 @@ actor Recorder {
         output.setSampleBufferDelegate(delegate, queue: queue)
 
         let session = AVCaptureSession()
+        // `automaticallyConfiguresApplicationAudioSession`は既定の真のまま（マイクの選択・FOAの経路を変えない）。
+        // 自動の設定はPlayAndRecordにするが、混ぜる指定は既定で無い（ヘッダの規定）ので、無音再生が
+        // `.mixWithOthers`で動いている間だけ、同じ指定にそろえる（iOS 18以降のAPI。deployment targetはiOS 26）
+        session.configuresApplicationAudioSessionToMixWithOthers = mixWithOthers
         session.beginConfiguration()
         guard session.canAddInput(deviceInput), session.canAddOutput(output) else {
             session.commitConfiguration()

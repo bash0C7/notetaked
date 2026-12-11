@@ -149,11 +149,16 @@ final class MobileFinalizer {
 
     /// 起動時の回復。7日を過ぎた生音声を消し、確定していない生音声（一段目）・取り込みの済んでいない結果・
     /// 二段目の途中の`candidates.jsonl`を、Macと同じ判断で順番待ちへ入れる
-    func recoverAtLaunch(recordingPrefix: String? = nil) {
+    /// - Parameter excluding: まだ小片が届き続けるかもしれないWatchの収録のprefix。確定の対象から外す
+    ///   （途中までの生音声を確定して、後から届く小片を取りこぼさないため）
+    func recoverAtLaunch(recordingPrefix: String? = nil, excluding: Set<String> = []) {
         Task { @MainActor [self] in
             let pruned = await engine.pruneRawAudio(recordingPrefix: recordingPrefix) { Diag.log("finalize: \($0)") }
             if !pruned.isEmpty { Diag.log("finalize: \(pruned.count)件の生音声を保持期間（\(RawAudioRetention.days)日）の経過で消しました") }
-            let recovery = await engine.recovery(recordingPrefix: recordingPrefix)
+            var recovery = await engine.recovery(recordingPrefix: recordingPrefix)
+            recovery.actions.removeAll { excluding.contains($0.prefix) }
+            recovery.refinalizations.removeAll { excluding.contains($0.prefix) }
+            recovery.gaveUp.removeAll { excluding.contains($0) }
             for error in recovery.errors { Diag.log("finalize: 生音声を読めません: \(error)") }
             for prefix in recovery.gaveUp {
                 states[prefix] = FinalizeStateEvent(
@@ -455,4 +460,12 @@ private final class WeakBridge: @unchecked Sendable {
 private final class UncheckedTaskBox: @unchecked Sendable {
     let task: BGTask
     init(_ task: BGTask) { self.task = task }
+}
+
+extension RecoveryAction {
+    var prefix: String {
+        switch self {
+        case .finalize(let prefix), .importResult(let prefix, _), .render(let prefix), .fuse(let prefix): return prefix
+        }
+    }
 }

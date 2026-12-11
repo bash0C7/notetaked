@@ -123,10 +123,20 @@ private struct RecordingRow: View {
     let entry: RecordingEntry
     let status: String
 
+    /// prefixの端末の印（`iphone` / `watch`）から出す、収録した端末の名前。Macの収録は印が無い
+    private var deviceLabel: String? {
+        switch entry.deviceMark {
+        case "iphone": return "iPhone"
+        case "watch": return "Watch"
+        case let mark?: return mark
+        case nil: return nil
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(entry.title)
-            Text(entry.deviceMark != nil ? "iPhone　\(status)" : status)
+            Text(deviceLabel.map { "\($0)　\(status)" } ?? status)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }

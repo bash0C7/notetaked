@@ -118,9 +118,15 @@ public struct WatchObsRecord: Codable, Sendable, Equatable {
 public enum WatchTransferKind: Sendable, Equatable {
     case chunk
     case obs
+    /// 収録の終わりの印（`WatchRecordingEnd`）
+    case end
 
     public static func of(_ metadata: [String: Any]) -> WatchTransferKind {
-        (metadata["kind"] as? String) == "obs" ? .obs : .chunk
+        switch metadata["kind"] as? String {
+        case "obs": return .obs
+        case "end": return .end
+        default: return .chunk
+        }
     }
 }
 

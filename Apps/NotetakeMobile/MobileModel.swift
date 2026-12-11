@@ -30,14 +30,14 @@ final class MobileModel {
     var volatileText: String { display.volatileText }
     /// `Documents`の収録（新しい順）
     private(set) var recordings: [RecordingEntry] = []
-    /// WatchRelayが現在扱っているWatch session（=収録）の数。ContentViewに「Watch: N stream」で出す
+    /// ライブの層で処理中のWatchの収録の数。ContentViewに「Watch: N stream」で出す
     private(set) var watchStreams = 0
     var lastError: String?
     /// 直近の取り込み音量。Recorderからの通知で伸び、取り込みの開始で作り直す
     private(set) var levelHistory = LevelHistory()
     /// 最後に確定した文字が出た時刻（epoch ms）。取り込みの開始で`nil`へ戻る
     private(set) var lastTextAtMS: Int64?
-    /// iPhoneが組み立てたWatchの状態。小片の受領・記録・文字起こし・受け取り箱の件数で更新する
+    /// iPhoneが組み立てたWatchの状態。小片の受領・記録・ライブの文字・受け取り箱の件数で更新する
     private(set) var watchStatus: WatchStatusSnapshot?
 
     /// Watch受信モード（無音再生で背面に生き、Watchの小片を随時受け取る）。入切は`UserDefaults`へ保存する
@@ -67,6 +67,10 @@ final class MobileModel {
     /// 再開は停止の完了を待つ（`Recorder.start`が`await`の間に再入されるのを避ける）
     private var lifecycleTask: Task<Void, Never>?
     private var watchRelay: WatchRelay?
+    /// Watchの収録をiPhoneの収録として保存する（小片の変換・並べ替え・ライブの層・収録の終わりの判断）
+    private var watchIngest: WatchRecordingIngest?
+    /// 終わりの印が来ないままの収録を、appが動いている間に見張る
+    private var watchTickTask: Task<Void, Never>?
     // `WCSession.delegate`はweak参照のため、こちらで強参照を保持し続ける必要がある
     private var watchSessionDelegate: WatchSessionDelegate?
     private let inboxStore = WatchInboxStore.standard()
@@ -86,7 +90,8 @@ final class MobileModel {
 
     init() {
         finalizer = MobileFinalizer(gate: livePipeline.gate)
-        if let data = try? Data(contentsOf: Self.watchStatusURL()),
+        DiagnosticsStore.migrateFromDocuments()
+        if let data = try? Data(contentsOf: DiagnosticsStore.watchStatusURL()),
             let json = String(data: data, encoding: .utf8),
             let saved = try? WatchStatusSnapshot.decode(json: json)
         {
@@ -96,14 +101,13 @@ final class MobileModel {
         connectWatch()
         didBecomeActive()
         refreshRecordings()
-        // 前回の起動で確定し切れなかった収録（落ちた・打ち切られた）を、続きから確定する
-        finalizer.recoverAtLaunch()
-    }
-
-    /// `Documents/watch-status.json`。更新のたびに保存し、起動時に読み戻す
-    private static func watchStatusURL() -> URL {
-        let base: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("watch-status.json")
+        // 前回の起動で確定し切れなかった収録（落ちた・打ち切られた）を、続きから確定する。
+        // まだ小片が届き続けるかもしれないWatchの収録は、途中までを確定しないよう対象から外す
+        let ingest = watchIngest
+        Task { @MainActor [finalizer] in
+            let open = await ingest?.openPrefixes() ?? []
+            finalizer.recoverAtLaunch(excluding: open)
+        }
     }
 
     private static func applicationSupportDirectory() -> URL {
@@ -115,48 +119,67 @@ final class MobileModel {
 
     // MARK: - Watch relay
 
-    /// WatchRelayを起動し、`WCSession.isSupported()`ならdelegateを登録してactivateする。
-    /// Watch非対応（実機がWatch非対応、または未ペアリング）の場合もrelay自体は作っておく
-    /// （何も受信しないだけで無害。idleループも最初の小片が届くまで動かない）。
+    /// Watchの収録を保存する仕組み（`WatchRecordingIngest`）と受け取り箱の列を作り、`WCSession.isSupported()`なら
+    /// delegateを登録してactivateする。Watch非対応（実機がWatch非対応、または未ペアリング）の場合も作っておく
+    /// （何も受信しないだけで無害）。
     private func connectWatch() {
         let box = WeakBox(self)
-        let relay = WatchRelay(
-            locale: Self.locale,
-            store: inboxStore,
-            ledgerURL: Self.applicationSupportDirectory().appendingPathComponent("watch-ledger.json"),
-            onSegment: { segment in
-                // WatchRelay側のpieceTaskはこのclosureの完了をawaitしてから次のpieceへ進む
-                // （WatchRelay.init参照）。ここで内側のTaskを`await`せず`Task { @MainActor in }`
-                // だけ積んで即returnすると、複数segmentのMainActor移送がFIFO順で実行される保証が
-                // 無くなり、画面の一覧に届いた順と違う順で出うる。そのためTaskの完了を待ちきる
-                let task = Task { @MainActor in
-                    guard let model = box.value else { return }
-                    await model.handleWatchSegment(segment)
-                }
-                await task.value
-            },
-            onStreamCount: { count in
-                Task { @MainActor in
-                    box.value?.watchStreams = count
-                }
-            },
-            onChunkFed: { meta in
-                RelayTrace.record(.chunkFed, device: meta.device, session: meta.session, index: meta.index)
-                Task { @MainActor in
-                    box.value?.wakeResponder.activity(atMS: Self.currentMS())
-                }
-            },
-            onInboxChange: {
-                Task { @MainActor in
-                    box.value?.refreshInboxCount()
-                }
-            }
-        )
+        let store = inboxStore
+        let livePipeline = livePipeline
+        let outputDirectory = MobileRecordingStore.documentsDirectory()
+        let captureRoot = MobileRecordingStore.captureRoot()
+        // 受け取り箱の列は`relay`をfeederに作る。`intake`はWatchのライブ処理を始める時に、まとめて届いたか（遅れ）を見る
+        let intakeBox = IntakeBox()
+        let ingest = WatchRecordingIngest(
+            configuration: .init(
+                stateURL: Self.applicationSupportDirectory().appendingPathComponent("watch-recordings.json"),
+                prefixTaken: { prefix in
+                    let manager = FileManager.default
+                    return manager.fileExists(atPath: captureRoot.appendingPathComponent(prefix).path)
+                        || manager.fileExists(
+                            atPath: SessionFiles.timedURL(prefix: prefix, directory: outputDirectory).path)
+                },
+                openLive: { prefix, chunk in
+                    let preparation = try await livePipeline.prepare(locale: Self.locale)
+                    // 小片はまとめて届く（実時間より速い）ので、溜まっている時は1系統へ降格して負荷を抑える。
+                    // 確定（L3）は2系統のまま
+                    let mode: DualLiveTranscriber.Mode =
+                        intakeBox.backlog >= Self.watchSingleBacklog ? .single : preparation.mode
+                    for notice in preparation.notices { Diag.log("watch live: \(notice)") }
+                    let pipeline = try await livePipeline.open(
+                        prefix: prefix, source: .watch, platform: .watchos, owner: chunk.owner,
+                        deviceID: chunk.device, deviceName: chunk.deviceName,
+                        input: InputDevice(name: "Apple Watch", uid: chunk.device, spatial: false),
+                        locale: Self.locale, mode: mode, direction: nil)
+                    let events = pipeline.events
+                    Task { @MainActor in
+                        for await event in events { box.value?.handleWatchLive(event) }
+                    }
+                    return pipeline
+                },
+                closed: { prefix, pipeline, _ in
+                    await MainActor.run { box.value?.watchRecordingClosed(prefix: prefix, pipeline: pipeline) }
+                },
+                report: { token, outcome in
+                    // 受け取り箱の1件は`apply`で消えうるので、計測の記録に使う値を先に読む
+                    let meta = store.entry(id: token)?.metadata
+                    if WatchRelay.apply(outcome, token: token, store: store) {
+                        if let meta {
+                            RelayTrace.record(.chunkFed, device: meta.device, session: meta.session, index: meta.index)
+                        }
+                        Task { @MainActor in box.value?.watchChunkProcessed() }
+                    }
+                    Task { @MainActor in box.value?.refreshInboxCount() }
+                },
+                log: { Diag.log("watch: \($0)") },
+                liveCountChanged: { count in Task { @MainActor in box.value?.watchStreams = count } }))
+        watchIngest = ingest
+        let relay = WatchRelay(store: store, ingest: ingest)
         watchRelay = relay
-        // 列は`relay`をfeederに作る。`relay`は列の未処理件数を後から受け取る
         let intake = WatchIntakeQueue(feeder: relay)
+        intakeBox.intake = intake
         watchIntake = intake
-        Task { await relay.attach(backlog: { intake.backlog }) }
+        startWatchTick()
         guard WCSession.isSupported() else { return }
         let delegate = WatchSessionDelegate(
             store: inboxStore,
@@ -176,6 +199,9 @@ final class MobileModel {
                     box.value?.handleWatchObs(records, device: device)
                 }
             },
+            onEnd: { end in
+                Task { await ingest.receive(end: end) }
+            },
             onWake: { wake in
                 // `box.value`は合図の時点で生きている。いなければ受領時刻だけ返す
                 box.value?.watchWoke(wake) ?? Self.currentMS()
@@ -186,10 +212,70 @@ final class MobileModel {
         WCSession.default.activate()
     }
 
+    /// Watchの小片が溜まっている件数がこれ以上なら、ライブの認識を1系統にする
+    private nonisolated static let watchSingleBacklog = 3
+    private static let watchTickInterval: Duration = .seconds(60)
+
+    /// 受け取り箱の列を、列より先に作る`WatchRecordingIngest`の設定から参照するための箱
+    private final class IntakeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: WatchIntakeQueue?
+        var intake: WatchIntakeQueue? {
+            get { lock.withLock { stored } }
+            set { lock.withLock { stored = newValue } }
+        }
+        var backlog: Int { intake?.backlog ?? 0 }
+    }
+
+    /// 終わりの印が来ないままの収録を閉じる確認。受け取り箱の列に小片が残っている間は、まだ届いていないものとして閉じない
+    private func startWatchTick() {
+        watchTickTask?.cancel()
+        let ingest = watchIngest
+        let intake = watchIntake
+        watchTickTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.watchTickInterval)
+                if Task.isCancelled { return }
+                if (intake?.backlog ?? 0) == 0 { await ingest?.tick() }
+            }
+        }
+    }
+
+    /// Watchの収録のライブ処理の出来事。発話の本文は画面（Watchの状態の最後の文字）へだけ出し、logへは入れない
+    private func handleWatchLive(_ event: LiveSessionEvent) {
+        switch event {
+        case .volatile:
+            break
+        case .utterance(let utterance):
+            wakeResponder.activity(atMS: Self.currentMS())
+            watchTracker.textEmitted(utterance.text, atMS: Self.currentMS())
+            watchStatusChanged()
+        case .log(let message):
+            Diag.log("watch live: \(message)")
+        case .error(let message):
+            lastError = message
+        }
+    }
+
+    private func watchChunkProcessed() {
+        wakeResponder.activity(atMS: Self.currentMS())
+    }
+
+    /// Watchの収録が閉じた（終わりの印の番号までそろった、または最後の小片から30分たった）時。
+    /// ライブの合成の残りを待ち終えてから、小片をつないだ全体で確定（L3）する
+    private func watchRecordingClosed(prefix: String, pipeline: LiveSessionPipeline?) {
+        refreshRecordings()
+        Task { @MainActor in
+            await pipeline?.settled()
+            self.refreshRecordings()
+            self.finalizer.enqueue(prefix: prefix)
+        }
+    }
+
     // MARK: - Watchに起こされた時
 
     /// Watchの合図（`didReceiveMessage`）で呼ばれる。背面ならbackground taskを取り、起きている約30秒のうちに
-    /// 受信→文字起こしを済ませる。返す受領時刻は合図への返事に載る
+    /// 受信→生音声への書き込みとライブの層への流し込みを済ませる。返す受領時刻は合図への返事に載る
     /// （background taskを取った後に返すので、返事の前にsuspendされない）
     func watchWoke(_ wake: WatchWakeMessage) -> Int64 {
         let nowMS = Self.currentMS()
@@ -221,41 +307,23 @@ final class MobileModel {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled else { return }
-                if await self.endWakeTaskIfDone() { return }
+                if self.endWakeTaskIfDone() { return }
             }
         }
     }
 
     /// 1秒ごと。仕事が済んだか期限が近ければtaskを終える。終えたらtrue
-    private func endWakeTaskIfDone() async -> Bool {
+    private func endWakeTaskIfDone() -> Bool {
         guard wakeResponder.holdsTask else { return true }
-        let progress = wakeProgress()
-        guard wakeResponder.shouldEnd(progress) else { return false }
-        // 台帳に処理済みと記録した小片の末尾の音声は、次の合図までanalyzerの中で確定せずに残る。
-        // suspendの間に落とされると失われるので、期限に余裕がある時は、閉じて確定させてから終える。
-        let generation = wakeResponder.taskGeneration
-        if progress.remainingSeconds > WatchWakeResponder.finishStreamsMinRemainingSeconds {
-            await watchRelay?.finishAll()
-            // finishAllの間に次の合図が来て、taskを取り直したり新しい小片を受けたりしうる。
-            // 新しい進み具合で判定し直し、古い監視が新しいtaskを終えない
-            switch wakeResponder.outcomeAfterFinalize(startedGeneration: generation, progress: wakeProgress()) {
-            case .endNow: break
-            case .keepMonitoring: return false
-            case .taskReplaced: return true
-            }
-        }
-        guard wakeResponder.holdsTask else { return true }
-        guard wakeResponder.holdsTask, wakeResponder.taskGeneration == generation else { return true }
+        guard wakeResponder.shouldEnd(wakeProgress()) else { return false }
+        // ライブの認識の末尾がsuspendで失われても、生音声は書き込み済みなので、確定（L3）が補う。ここでは閉じない
         finishWakeTask(event: .taskEnded)
         return true
     }
 
     private func wakeProgress() -> WatchWakeResponder.Progress {
-        // 送り先のMacが無いので、未送信と接続は常に無い（受け取り箱の処理待ちだけで終えどきが決まる）
         WatchWakeResponder.Progress(
             intakeBacklog: watchIntake?.backlog ?? 0,
-            unackedSegments: 0,
-            peerConnected: false,
             remainingSeconds: UIApplication.shared.backgroundTimeRemaining,
             nowMS: Self.currentMS())
     }
@@ -308,9 +376,13 @@ final class MobileModel {
     private func recoverInbox() {
         guard let intake = watchIntake else { return }
         let store = inboxStore
+        let ingest = watchIngest
         let nowMS = Self.currentMS()
         Task.detached {
             _ = store.recover(into: intake, nowMS: nowMS)
+            // 回収した小片を処理し終えてから、時間切れの確認をする（未処理の小片が残る収録を、先に閉じないため）
+            await intake.drain()
+            await ingest?.tick()
         }
         refreshInboxCount()
     }
@@ -321,27 +393,24 @@ final class MobileModel {
         watchStatusChanged()
     }
 
-    /// 1日1回まで。`Documents/watch-obs`の記録と受領記録・`Documents/relay-trace`の計測の記録で30日を、
-    /// `watch-inbox/failed`で7日を過ぎたものを消し、台帳の30日より古いsessionを消す
+    /// 1日1回まで。`watch-obs`の記録と受領記録・`relay-trace`の計測の記録で30日を、
+    /// `watch-inbox/failed`で7日を過ぎたものを消す（置き場所は`DiagnosticsStore`）
     private func applyRetentionIfDue() {
         let nowMS = Self.currentMS()
         let last = Int64(UserDefaults.standard.double(forKey: Self.retentionDefaultsKey))
         guard nowMS - last >= Self.retentionIntervalMS else { return }
         UserDefaults.standard.set(Double(nowMS), forKey: Self.retentionDefaultsKey)
         let store = inboxStore
-        let relay = watchRelay
-        let dayMS: Int64 = 86_400_000
         Task.detached {
             WatchInboxStore.prune(
-                directory: WatchSessionDelegate.watchObsDirectory(), days: RetentionPolicy.receiptDays,
+                directory: DiagnosticsStore.watchObsDirectory(), days: RetentionPolicy.receiptDays,
                 nowMS: nowMS, matching: { $0.hasPrefix("receipts-") })
             WatchInboxStore.prune(
-                directory: WatchSessionDelegate.watchObsDirectory(), days: RetentionPolicy.obsDays,
+                directory: DiagnosticsStore.watchObsDirectory(), days: RetentionPolicy.obsDays,
                 nowMS: nowMS, matching: { !$0.hasPrefix("receipts-") })
             WatchInboxStore.prune(
                 directory: RelayTrace.directory(), days: RetentionPolicy.obsDays, nowMS: nowMS)
             store.pruneFailed(nowMS: nowMS)
-            await relay?.pruneLedger(olderThanMS: nowMS - Int64(RetentionPolicy.obsDays) * dayMS)
         }
     }
 
@@ -359,16 +428,8 @@ final class MobileModel {
     private func watchStatusChanged() {
         watchStatus = watchTracker.snapshot
         if let snapshot = watchStatus, let json = try? snapshot.encodedJSON() {
-            try? Data(json.utf8).write(to: Self.watchStatusURL(), options: .atomic)
+            try? Data(json.utf8).write(to: DiagnosticsStore.watchStatusURL(), options: .atomic)
         }
-    }
-
-    /// WatchRelayから届いたSegmentは、Task 12でローカル保存につなぐまで、Watchの状態の最後の文字として画面へ出すだけにする
-    private func handleWatchSegment(_ segment: Segment) async {
-        wakeResponder.activity(atMS: Self.currentMS())
-        RelayTrace.record(.segEnqueued, device: segment.device, endAtMS: segment.end)
-        watchTracker.textEmitted(segment.text, atMS: Self.currentMS())
-        watchStatusChanged()
     }
 
     // MARK: - Indicator
@@ -406,18 +467,19 @@ final class MobileModel {
         applyListeningDecision()
     }
 
-    /// 入切・mic収録の開始と停止・中断の終わり・前面化のたびに呼ぶ
+    /// 入切・mic収録の開始と停止・中断の終わり・前面化のたびに呼ぶ。
+    /// mic収録中も無音再生を止めない（Watchの小片を受け取り続ける）。audio sessionの扱いは`WatchListener`が持つ
     func applyListeningDecision() {
         let nowMS = Self.currentMS()
         listeningExpiryTask?.cancel()
         listeningExpiryTask = nil
-        switch listeningMode.decide(nowMS: nowMS, isMicRecording: isMicBusy) {
+        switch listeningMode.decide(nowMS: nowMS) {
         case .play:
-            ensureListener().play()
+            ensureListener().play(micActive: isMicBusy)
         case .stop:
-            watchListener?.stop()
+            watchListener?.stop(micActive: isMicBusy)
         case .stopAndDisable:
-            watchListener?.stop()
+            watchListener?.stop(micActive: isMicBusy)
             listeningMode.disable()
         }
         if let remaining = listeningMode.remainingUntilAutoOffMS(nowMS: nowMS) {
@@ -446,7 +508,7 @@ final class MobileModel {
         lastError = nil
         isRecording = true
         isMicBusy = true
-        // mic収録のaudio sessionと奪い合わないよう、先に無音再生を止める
+        // 無音再生はそのまま続ける。マイクを開く側が、同じaudio sessionで両立させる（`Recorder.start`の`mixWithOthers`）
         applyListeningDecision()
         let previous = lifecycleTask
         lifecycleTask = Task {
@@ -463,6 +525,7 @@ final class MobileModel {
                 self.lastTextAtMS = nil
                 let prefix = self.nextPrefix()
                 let started = try await self.recorder.start(
+                    mixWithOthers: self.watchListener?.isPlaying ?? false,
                     makePipeline: { input, direction in
                         try await self.openPipeline(prefix: prefix, input: input, direction: direction)
                     },
@@ -586,5 +649,5 @@ final class MobileModel {
         recordings = MobileRecordingStore.entries()
     }
 
-    private static let locale = Locale(identifier: "ja-JP")
+    private nonisolated static let locale = Locale(identifier: "ja-JP")
 }

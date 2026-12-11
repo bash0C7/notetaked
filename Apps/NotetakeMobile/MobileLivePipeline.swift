@@ -4,7 +4,7 @@ import NotetakeEngine
 
 /// iPhoneの収録ごとのライブ処理（`LiveSessionPipeline`）を作り、app全体で1本の合成の待ち行列（`SharedFusion`）を持つ。
 /// mic収録の要求は`.mic`、Watch収録の要求は`.watch`の優先度で同じ待ち行列へ入る。
-/// Watch収録は別の`LiveSessionPipeline`をここから同時に作って動かせる（その配線はTask 16）。
+/// Watch収録は別の`LiveSessionPipeline`をここから同時に作って動かす（`WatchRecordingIngest`が呼ぶ）。
 /// `gate`は収録後の二段目（L3）と、modelの呼び出しを譲り合うためのもの
 @available(iOS 26, *)
 final class MobileLivePipeline: Sendable {
