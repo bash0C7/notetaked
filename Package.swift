@@ -33,7 +33,11 @@ let package = Package(
             exclude: ["Info.plist"]
         ),
         .testTarget(name: "NotetakeCoreTests", dependencies: ["NotetakeCore"]),
-        .testTarget(name: "NotetakeEngineTests", dependencies: ["NotetakeEngine"]),
+        .testTarget(
+            name: "NotetakeEngineTests",
+            dependencies: ["NotetakeEngine"],
+            resources: [.copy("Fixtures")]
+        ),
         .testTarget(name: "notetakedTests", dependencies: ["notetaked"]),
     ]
 )

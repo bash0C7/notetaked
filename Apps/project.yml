@@ -86,7 +86,12 @@ targets:
   NotetakeEngineTests:
     type: bundle.unit-test
     platform: iOS
-    sources: [../Tests/NotetakeEngineTests]
+    sources:
+      - path: ../Tests/NotetakeEngineTests
+        excludes: ["Fixtures/**"]
+      - path: ../Tests/NotetakeEngineTests/Fixtures
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: NotetakeCore
         product: NotetakeEngine
