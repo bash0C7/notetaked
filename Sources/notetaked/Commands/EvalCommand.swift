@@ -15,9 +15,12 @@ struct Eval: AsyncParsableCommand {
         abstract: "Measure character error rate and time to first text per layer",
         discussion: """
             出力は1fixtureにつき `live-L1` と `batch-L3` の2行。
-            タブ区切りで `<fixture>\\t<layer>\\t<cer>\\t<firstTextMS>`。
-            firstTextMSは、fixtureの先頭を実時間の速さで流し始めてから、最初の暫定結果が届くまでの壁時計のms。
-            音声の最初の発話開始からではない。batchは `-`。
+            タブ区切りで `<fixture>\\t<layer>\\t<cer>\\t<firstTextMS>\\t<finalLagMS>`。
+            liveは音声を実時間の速さで流し、終わった後も実時間で無音を流し続けて結果を待つ（上限は音声長+15秒）。
+            firstTextMSは、fixtureの先頭を流し始めてから、最初の暫定結果が届くまでの壁時計のms。
+            音声の最初の発話開始からではない。
+            finalLagMSは、音声の終わりから、最後の確定結果が届くまでのms（音声の終わりより前なら0）。
+            batchの2列は `-`。
             """
     )
 
@@ -39,7 +42,7 @@ struct Eval: AsyncParsableCommand {
             throw ValidationError("eval requires macOS 26 or later")
         }
         let rows = try await measure()
-        print(EvalRow.render(rows, json: json))
+        print(try EvalRow.render(rows, json: json))
         #else
         throw ValidationError("Speech framework is unavailable on this platform")
         #endif
@@ -63,14 +66,14 @@ struct Eval: AsyncParsableCommand {
                 EvalRow(
                     fixture: name, layer: "live-L1",
                     cer: CharacterErrorRate.compute(reference: reference, hypothesis: live.text),
-                    firstTextMS: live.firstTextMS))
+                    firstTextMS: live.firstTextMS, finalLagMS: live.finalLagMS))
             FileHandle.standardError.write(Data("eval: \(name) batch\n".utf8))
             let batchText = try await EvalAudio.runBatch(samples: samples, locale: selectedLocale)
             rows.append(
                 EvalRow(
                     fixture: name, layer: "batch-L3",
                     cer: CharacterErrorRate.compute(reference: reference, hypothesis: batchText),
-                    firstTextMS: nil))
+                    firstTextMS: nil, finalLagMS: nil))
         }
         return rows
     }
@@ -82,17 +85,28 @@ struct EvalRow: Codable, Equatable {
     var layer: String
     var cer: Double
     var firstTextMS: Int?
+    var finalLagMS: Int?
 
-    static func render(_ rows: [EvalRow], json: Bool) -> String {
+    // 値が無い列（batchの時間）も、JSONでキーごと消さずnullで出す。列の有無で形が変わらないようにするため
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(fixture, forKey: .fixture)
+        try container.encode(layer, forKey: .layer)
+        try container.encode(cer, forKey: .cer)
+        try container.encode(firstTextMS, forKey: .firstTextMS)
+        try container.encode(finalLagMS, forKey: .finalLagMS)
+    }
+
+    static func render(_ rows: [EvalRow], json: Bool) throws -> String {
         if json {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = (try? encoder.encode(rows)) ?? Data("[]".utf8)
-            return String(decoding: data, as: UTF8.self)
+            return String(decoding: try encoder.encode(rows), as: UTF8.self)
         }
         return rows.map { row in
             let first = row.firstTextMS.map(String.init) ?? "-"
-            return "\(row.fixture)\t\(row.layer)\t\(String(format: "%.4f", row.cer))\t\(first)"
+            let lag = row.finalLagMS.map(String.init) ?? "-"
+            return "\(row.fixture)\t\(row.layer)\t\(String(format: "%.4f", row.cer))\t\(first)\t\(lag)"
         }.joined(separator: "\n")
     }
 }
@@ -124,46 +138,104 @@ enum EvalAudio {
     struct LiveResult {
         var text: String
         var firstTextMS: Int?
+        var finalLagMS: Int?
     }
 
-    /// 音声を実時間の速さで`Transcriber.feed`し、確定した結果をつないだ文と、最初の結果が届くまでの時間を返す
+    /// 音声を流している間にcollectorとfeederが共有する、結果の到着の記録
+    private final class Arrivals: @unchecked Sendable {
+        private let lock = NSLock()
+        private var firstText: ContinuousClock.Instant?
+        private var lastPiece: ContinuousClock.Instant?
+        private var lastFinal: ContinuousClock.Instant?
+        private var finals: [String] = []
+
+        func record(_ piece: TranscriptPiece, at now: ContinuousClock.Instant) {
+            lock.lock()
+            defer { lock.unlock() }
+            if firstText == nil, !piece.text.isEmpty { firstText = now }
+            lastPiece = now
+            if piece.isFinal {
+                lastFinal = now
+                finals.append(piece.text)
+            }
+        }
+
+        struct Snapshot {
+            var firstText: ContinuousClock.Instant?
+            var lastPiece: ContinuousClock.Instant?
+            var lastFinal: ContinuousClock.Instant?
+            var text: String
+        }
+
+        func snapshot() -> Snapshot {
+            lock.lock()
+            defer { lock.unlock() }
+            return Snapshot(firstText: firstText, lastPiece: lastPiece, lastFinal: lastFinal, text: finals.joined())
+        }
+    }
+
+    /// 音声の終わりの後に無音を流して結果を待つ長さの上限（ms）
+    static let liveTailLimitMS = 15_000
+    /// 音声の終わりの後、最後の確定からこの間（ms）何も届かなければ待つのをやめる
+    static let liveQuietMS = 2_000
+
+    /// 音声を実時間の速さで`Transcriber.feed`する。終わった後も`finish()`を呼ばず、実時間で無音を流して
+    /// 結果を待つ。`finish()`の強制的な確定に頼ると、発話中の遅れが測れず、流し終えた時刻が値になってしまうため
     static func runLive(samples: [Float], locale: Locale) async throws -> LiveResult {
         let transcriber = try await Transcriber(locale: locale, origin: Date())
         let converter = try AudioConverter(from: PCMBuffer.captureFormat(), to: transcriber.inputFormat)
         let pieces = try await transcriber.start()
         let clock = ContinuousClock()
         let started = clock.now
-        let collector = Task { () -> LiveResult in
-            var finals: [String] = []
-            var first: Int?
-            for await piece in pieces {
-                if first == nil, !piece.text.isEmpty {
-                    first = milliseconds(of: clock.now - started)
-                }
-                if piece.isFinal { finals.append(piece.text) }
-            }
-            return LiveResult(text: finals.joined(), firstTextMS: first)
+        let arrivals = Arrivals()
+        let collector = Task {
+            for await piece in pieces { arrivals.record(piece, at: clock.now) }
         }
 
-        let chunkSamples = CapturePCM.sampleRate * liveChunkMS / 1000
-        var position = 0
-        var sampleTime: AVAudioFramePosition = 0
-        var tick = 0
-        while position < samples.count {
-            let end = Swift.min(position + chunkSamples, samples.count)
-            let buffer = try PCMBuffer.make(
-                samples: Array(samples[position..<end]), format: PCMBuffer.captureFormat())
-            let converted = try converter.convert(buffer)
-            let convertedFrames = converted.frameLength
-            await transcriber.feed(converted, at: sampleTime)
-            sampleTime += AVAudioFramePosition(convertedFrames)
-            position = end
-            tick += 1
-            // 実時間の速さを保つため、流し始めからの累積で待つ。小片ごとの待ちを足すと遅れが溜まる
-            try await clock.sleep(until: started + .milliseconds(tick * liveChunkMS))
+        do {
+            let chunkSamples = CapturePCM.sampleRate * liveChunkMS / 1000
+            let audioEndMS = samples.count * 1000 / CapturePCM.sampleRate
+            let limitMS = audioEndMS + liveTailLimitMS
+            var sampleTime: AVAudioFramePosition = 0
+            var tick = 0
+            while tick * liveChunkMS < limitMS {
+                let from = tick * chunkSamples
+                let chunk: [Float] =
+                    from < samples.count
+                    ? Array(samples[from..<Swift.min(from + chunkSamples, samples.count)])
+                    : [Float](repeating: 0, count: chunkSamples)
+                let buffer = try PCMBuffer.make(samples: chunk, format: PCMBuffer.captureFormat())
+                let converted = try converter.convert(buffer)
+                let convertedFrames = converted.frameLength
+                await transcriber.feed(converted, at: sampleTime)
+                sampleTime += AVAudioFramePosition(convertedFrames)
+                tick += 1
+                // 実時間の速さを保つため、流し始めからの累積で待つ。小片ごとの待ちを足すと遅れが溜まる
+                try await clock.sleep(until: started + .milliseconds(tick * liveChunkMS))
+
+                // 音声の終わり以降に最後の確定が届き、その後しばらく何も届かなければ、待つ必要が無い
+                let now = arrivals.snapshot()
+                if let lastFinal = now.lastFinal, lastFinal == now.lastPiece,
+                    milliseconds(of: lastFinal - started) >= audioEndMS,
+                    milliseconds(of: clock.now - lastFinal) >= liveQuietMS
+                {
+                    break
+                }
+            }
+            try await transcriber.finish()
+            await collector.value
+        } catch {
+            collector.cancel()
+            await transcriber.cancel()
+            throw error
         }
-        try await transcriber.finish()
-        return await collector.value
+
+        let result = arrivals.snapshot()
+        let audioEnd = started + .milliseconds(samples.count * 1000 / CapturePCM.sampleRate)
+        return LiveResult(
+            text: result.text,
+            firstTextMS: result.firstText.map { milliseconds(of: $0 - started) },
+            finalLagMS: result.lastFinal.map { Swift.max(0, milliseconds(of: $0 - audioEnd)) })
     }
 
     /// 生音声の全sampleを`BatchTranscriber`へ渡し、確定した全phraseをつないだ文を返す
