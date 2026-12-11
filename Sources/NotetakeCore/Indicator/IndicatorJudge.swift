@@ -122,12 +122,6 @@ public enum IndicatorJudge {
         return IndicatorMessage(severity: .alert, text: text)
     }
 
-    /// peerNameは切れた相手の呼び名。Macから見れば「iPhone」、iPhoneから見れば「Mac」
-    public static func judgePeer(wasConnected: Bool, connected: Bool, peerName: String = "iPhone") -> IndicatorMessage? {
-        guard wasConnected, !connected else { return nil }
-        return IndicatorMessage(severity: .caution, text: "\(peerName)との接続が切れました")
-    }
-
     /// 蓋が閉じていて内蔵マイクが使えないのは想定どおりなので、赤にせず情報として出す
     public static func lidClosedMessage(clamshellClosed: Bool, micUnavailable: Bool) -> IndicatorMessage? {
         guard clamshellClosed, micUnavailable else { return nil }

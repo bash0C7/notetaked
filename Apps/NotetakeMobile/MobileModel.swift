@@ -3,7 +3,7 @@ import NotetakeCore
 import UIKit
 import WatchConnectivity
 
-/// `self`（`@MainActor`だがSendable宣言はしていないクラス）を、actor（`PeerClient`/`Recorder`）から
+/// `self`（`@MainActor`だがSendable宣言はしていないクラス）を、actor（`Recorder`など）から
 /// 呼ばれる`@Sendable`closureの中で弱参照するための薄いbox。
 /// `value`への実際のアクセスは常に`Task { @MainActor in }`の中で行うため`@unchecked`は安全
 /// （`AudioConverter`が同じ考え方で`@unchecked Sendable`にしているのに倣う）。
@@ -12,7 +12,7 @@ private final class WeakBox<T: AnyObject>: @unchecked Sendable {
     init(_ value: T) { self.value = value }
 }
 
-/// iPhone appの中心的な状態: 設定・outbox・PeerClient・Recorderをまとめ、UIへ状態を出す
+/// iPhone appの中心的な状態: 設定・Recorder・Watchの中継をまとめ、UIへ状態を出す
 @MainActor
 @Observable
 final class MobileModel {
@@ -21,8 +21,6 @@ final class MobileModel {
     var settings = MobileSettings()
 
     private(set) var isRecording = false
-    private(set) var peerState: PeerClientState = .idle
-    private(set) var pendingCount = 0
     private(set) var lastText = ""
     /// WatchRelayが現在扱っているWatch session（=収録）の数。ContentViewに「Watch: N stream」で出す
     private(set) var watchStreams = 0
@@ -31,7 +29,7 @@ final class MobileModel {
     private(set) var levelHistory = LevelHistory()
     /// 最後に確定した文字が出た時刻（epoch ms）。取り込みの開始で`nil`へ戻る
     private(set) var lastTextAtMS: Int64?
-    /// iPhoneが組み立てたWatchの状態。小片の受領・記録・文字起こし・受け取り箱の件数で更新し、Macへも送る
+    /// iPhoneが組み立てたWatchの状態。小片の受領・記録・文字起こし・受け取り箱の件数で更新する
     private(set) var watchStatus: WatchStatusSnapshot?
 
     /// Watch受信モード（無音再生で背面に生き、Watchの小片を随時受け取る）。入切は`UserDefaults`へ保存する
@@ -48,15 +46,11 @@ final class MobileModel {
     /// 無音再生の判定にはこちらを渡し、`AVCaptureSession`が生きている間にaudio sessionを触らない
     private var isMicBusy = false
 
-    private let outbox: Outbox
     private let recorder = Recorder()
-    private var peerClient: PeerClient?
     private var recordingStartedAtMS: Int64?
     /// 開始と停止を1本の列にする。準備中の停止は開始が終わってから`recorder.stop()`へ届き、
     /// 再開は停止の完了を待つ（`Recorder.start`が`await`の間に再入されるのを避ける）
     private var lifecycleTask: Task<Void, Never>?
-    /// 一度でも`connected`になったか。切断（黄）は、つながっていた後だけ出す
-    private var hasEverConnected = false
     private var watchRelay: WatchRelay?
     // `WCSession.delegate`はweak参照のため、こちらで強参照を保持し続ける必要がある
     private var watchSessionDelegate: WatchSessionDelegate?
@@ -69,21 +63,13 @@ final class MobileModel {
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var wakeMonitorTask: Task<Void, Never>?
 
-    // Watchの状態の組み立てとMacへの送信（間引き）
+    // Watchの状態の組み立て
     private var watchTracker = WatchStatusTracker()
-    private var lastSentStatus: WatchStatusSnapshot?
-    private var lastStatusSentAtMS: Int64 = 0
-    private var statusSendTask: Task<Void, Never>?
-    private static let statusMinIntervalMS: Int64 = 5_000
     private var watchDeviceNames: [String: String] = [:]
     private static let retentionDefaultsKey = "watchRetentionLastRunMS"
     private static let retentionIntervalMS: Int64 = 86_400_000
 
     init() {
-        outbox = Outbox(directory: Self.applicationSupportDirectory())
-        // ペアリングコード未設定でもPeerClientは作っておく（`enqueue`がoutboxへのappendを
-        // 兼ねるため、録音がペアリング前でも蓄積転送できるようにする）。browsingはコードが
-        // あるときだけ始める
         if let data = try? Data(contentsOf: Self.watchStatusURL()),
             let json = String(data: data, encoding: .utf8),
             let saved = try? WatchStatusSnapshot.decode(json: json)
@@ -91,9 +77,7 @@ final class MobileModel {
             watchTracker = WatchStatusTracker(snapshot: saved)
             watchStatus = saved
         }
-        connectPeer()
         connectWatch()
-        Task { await self.refreshPendingCount() }
         didBecomeActive()
     }
 
@@ -108,59 +92,6 @@ final class MobileModel {
         let directory = base.appendingPathComponent("Notetake", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
-    }
-
-    // MARK: - Peer connection
-
-    /// 現在の設定でPeerClientを(再)生成し、browsingを開始する
-    private func connectPeer() {
-        let hello = HelloMessage(
-            device: settings.deviceID,
-            deviceName: settings.deviceName,
-            owner: settings.ownerName,
-            platform: .ios
-        )
-        let box = WeakBox(self)
-        let client = PeerClient(
-            hello: hello,
-            pairingCode: settings.pairingCode,
-            outbox: outbox,
-            onState: { state in
-                Task { @MainActor in
-                    guard let model = box.value else { return }
-                    model.peerState = state
-                    if case .connected = state {
-                        model.hasEverConnected = true
-                        RelayTrace.record(.peerConnected)
-                        // 接続の直後に1回、今のWatchの状態を送る
-                        model.sendWatchStatusIfNeeded(force: true)
-                    }
-                    await model.refreshPendingCount()
-                }
-            },
-            onAck: { seq in
-                Task { @MainActor in
-                    guard let model = box.value else { return }
-                    model.wakeResponder.activity(atMS: Self.currentMS())
-                    RelayTrace.record(.segAcked, seq: seq)
-                    await model.refreshPendingCount()
-                }
-            }
-        )
-        peerClient = client
-        if !settings.pairingCode.isEmpty {
-            Task { await client.start() }
-        }
-    }
-
-    /// ペアリングコード保存後に呼ぶ: 既存接続を止め、新しいコードで作り直す
-    /// （PSKはPeerClientのinit時に固定されるため、コードが変わったら差し替える）
-    func pairingCodeDidChange() {
-        let previous = peerClient
-        peerClient = nil
-        peerState = .idle
-        Task { await previous?.stop() }
-        connectPeer()
     }
 
     // MARK: - Watch relay
@@ -178,8 +109,7 @@ final class MobileModel {
                 // WatchRelay側のpieceTaskはこのclosureの完了をawaitしてから次のpieceへ進む
                 // （WatchRelay.init参照）。ここで内側のTaskを`await`せず`Task { @MainActor in }`
                 // だけ積んで即returnすると、複数segmentのMainActor移送がFIFO順で実行される保証が
-                // 無くなり、outbox.nextSeq()の採番順が届いた順と食い違いうる（HANDOFFに残る
-                // DaemonClientの同種の懸念と同じ問題）。そのためTaskの完了を待ちきる
+                // 無くなり、画面の一覧に届いた順と違う順で出うる。そのためTaskの完了を待ちきる
                 let task = Task { @MainActor in
                     guard let model = box.value else { return }
                     await model.handleWatchSegment(segment)
@@ -240,7 +170,7 @@ final class MobileModel {
     // MARK: - Watchに起こされた時
 
     /// Watchの合図（`didReceiveMessage`）で呼ばれる。背面ならbackground taskを取り、起きている約30秒のうちに
-    /// 受信→文字起こし→Macへの送信を済ませる。返す受領時刻は合図への返事に載る
+    /// 受信→文字起こしを済ませる。返す受領時刻は合図への返事に載る
     /// （background taskを取った後に返すので、返事の前にsuspendされない）
     func watchWoke(_ wake: WatchWakeMessage) -> Int64 {
         let nowMS = Self.currentMS()
@@ -255,7 +185,6 @@ final class MobileModel {
         case .keepTask, .foreground:
             break
         }
-        Task { await self.peerClient?.wake() }
         recoverInbox()
         return nowMS
     }
@@ -281,69 +210,39 @@ final class MobileModel {
     /// 1秒ごと。仕事が済んだか期限が近ければtaskを終える。終えたらtrue
     private func endWakeTaskIfDone() async -> Bool {
         guard wakeResponder.holdsTask else { return true }
-        let progress = await wakeProgress()
+        let progress = wakeProgress()
         guard wakeResponder.shouldEnd(progress) else { return false }
         // 台帳に処理済みと記録した小片の末尾の音声は、次の合図までanalyzerの中で確定せずに残る。
         // suspendの間に落とされると失われるので、期限に余裕がある時は、閉じて確定させてから終える。
-        // 閉じて出たsegはoutboxに残り、接続中なら送られ、ackが間に合わなければ次の接続で再送される
         let generation = wakeResponder.taskGeneration
         if progress.remainingSeconds > WatchWakeResponder.finishStreamsMinRemainingSeconds {
             await watchRelay?.finishAll()
             // finishAllの間に次の合図が来て、taskを取り直したり新しい小片を受けたりしうる。
             // 新しい進み具合で判定し直し、古い監視が新しいtaskを終えない
-            switch wakeResponder.outcomeAfterFinalize(startedGeneration: generation, progress: await wakeProgress()) {
+            switch wakeResponder.outcomeAfterFinalize(startedGeneration: generation, progress: wakeProgress()) {
             case .endNow: break
             case .keepMonitoring: return false
             case .taskReplaced: return true
             }
         }
         guard wakeResponder.holdsTask else { return true }
-        // 5秒間引きの待ちTaskはtaskを終えるとsuspendされ、Macに古い状態（未処理の件数など）が残る。
-        // 未送信の状態は間引きを無視して、送り終えてからtaskを終える
-        await flushWatchStatusBeforeEnding()
         guard wakeResponder.holdsTask, wakeResponder.taskGeneration == generation else { return true }
         finishWakeTask(event: .taskEnded)
         return true
     }
 
-    private func flushWatchStatusBeforeEnding() async {
-        guard let snapshot = watchStatus,
-            WatchWakeResponder.shouldFlushStatus(
-                current: snapshot, lastSent: lastSentStatus, peerConnected: isPeerConnected)
-        else { return }
-        statusSendTask?.cancel()
-        statusSendTask = nil
-        lastSentStatus = snapshot
-        lastStatusSentAtMS = Self.currentMS()
-        await peerClient?.sendWatchStatus(snapshot)
-    }
-
-    func didEnterBackground() {
-        Task { await self.peerClient?.noteBackgrounded() }
-    }
-
-    private func wakeProgress() async -> WatchWakeResponder.Progress {
-        var connecting = false
-        if case .connecting = peerState { connecting = true }
-        return WatchWakeResponder.Progress(
+    private func wakeProgress() -> WatchWakeResponder.Progress {
+        // 送り先のMacが無いので、未送信と接続は常に無い（受け取り箱の処理待ちだけで終えどきが決まる）
+        WatchWakeResponder.Progress(
             intakeBacklog: watchIntake?.backlog ?? 0,
-            unackedSegments: await outbox.unacknowledgedCount,
-            peerConnected: isPeerConnected,
+            unackedSegments: 0,
+            peerConnected: false,
             remainingSeconds: UIApplication.shared.backgroundTimeRemaining,
-            nowMS: Self.currentMS(), peerConnecting: connecting)
+            nowMS: Self.currentMS())
     }
 
     private func wakeTaskExpired() {
         guard wakeResponder.holdsTask else { return }
-        // 期限では待てないので、未送信の状態は間引きを無視して送り始めてから終える
-        if let snapshot = watchStatus,
-            WatchWakeResponder.shouldFlushStatus(
-                current: snapshot, lastSent: lastSentStatus, peerConnected: isPeerConnected)
-        {
-            statusSendTask?.cancel()
-            statusSendTask = nil
-            transmit(snapshot, atMS: Self.currentMS())
-        }
         finishWakeTask(event: .taskExpired)
     }
 
@@ -382,8 +281,6 @@ final class MobileModel {
     /// 起動時と前面になった時に呼ぶ。受け取り箱の小片を回収し、保持期間を過ぎたものを消す
     func didBecomeActive() {
         applyListeningDecision()
-        // 前面に戻った時も、背面で止まっていた再接続を作り直す（起動直後は停止中なので何もしない）
-        Task { await self.peerClient?.wake() }
         recoverInbox()
         applyRetentionIfDue()
     }
@@ -438,68 +335,20 @@ final class MobileModel {
         watchStatusChanged()
     }
 
-    /// trackerの結果を画面・ファイルへ反映し、Macへ送る
+    /// trackerの結果を画面・ファイルへ反映する
     private func watchStatusChanged() {
         watchStatus = watchTracker.snapshot
         if let snapshot = watchStatus, let json = try? snapshot.encodedJSON() {
             try? Data(json.utf8).write(to: Self.watchStatusURL(), options: .atomic)
         }
-        sendWatchStatusIfNeeded(force: false)
     }
 
-    /// 変化があった時、最短5秒あけて送る。`force`は接続の直後の1回（間隔と変化の確認を飛ばす）。
-    /// 間に合わなかった変化は、5秒たった時に最新の状態を1回送る
-    private func sendWatchStatusIfNeeded(force: Bool) {
-        guard let snapshot = watchStatus, case .connected = peerState else { return }
-        if !force, let last = lastSentStatus {
-            var normalized = snapshot
-            normalized.updatedAtMS = last.updatedAtMS
-            if normalized == last { return }
-        }
-        let nowMS = Self.currentMS()
-        let wait = Self.statusMinIntervalMS - (nowMS - lastStatusSentAtMS)
-        if force || wait <= 0 {
-            statusSendTask?.cancel()
-            statusSendTask = nil
-            transmit(snapshot, atMS: nowMS)
-            return
-        }
-        guard statusSendTask == nil else { return }
-        statusSendTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(wait))
-            guard let self, !Task.isCancelled else { return }
-            self.statusSendTask = nil
-            if let latest = self.watchStatus { self.transmit(latest, atMS: Self.currentMS()) }
-        }
-    }
-
-    private func transmit(_ snapshot: WatchStatusSnapshot, atMS: Int64) {
-        lastSentStatus = snapshot
-        lastStatusSentAtMS = atMS
-        let client = peerClient
-        Task { await client?.sendWatchStatus(snapshot) }
-    }
-
-    /// WatchRelayから届いたSegmentをoutboxへ積む。
-    ///
-    /// `segment.seq`はWatchRelay内では「そのWatch streamローカルな」連番でしかない。
-    /// Outboxはこのiphone 1台につき1本の単調増加するseqカウンタしか持たないため
-    /// （`nextSeq()` = ファイル中の最大seq + 1、deviceを区別しない）、ここで
-    /// outbox全体のseqへ採番し直す。`device`はWatch自身のidのまま残す。
-    ///
-    /// Mac側はSegmentを`(device, seq)`でdedupし、deviceごとにseqのcursorを進める
-    /// （`ack`はseqしか運ばない）。Watch deviceについて見えるseqは「iPhone全体seqの
-    /// 部分列」になるが、部分列であっても厳密に単調増加である（一度採番したseqを
-    /// 他のdeviceへ使い回すことはない）ため、Macの単調性チェック・重複排除・ack
-    /// cursorの前進は壊れない。
+    /// WatchRelayから届いたSegmentは、Task 12でローカル保存につなぐまで、Watchの状態の最後の文字として画面へ出すだけにする
     private func handleWatchSegment(_ segment: Segment) async {
-        // seqの採番は`PeerClient.enqueue`→`Outbox.appendAssigningSeq`が原子的に行う
         wakeResponder.activity(atMS: Self.currentMS())
-        let seq = await peerClient?.enqueue(segment)
-        RelayTrace.record(.segEnqueued, device: segment.device, seq: seq, endAtMS: segment.end)
+        RelayTrace.record(.segEnqueued, device: segment.device, endAtMS: segment.end)
         watchTracker.textEmitted(segment.text, atMS: Self.currentMS())
         watchStatusChanged()
-        await refreshPendingCount()
     }
 
     // MARK: - Indicator
@@ -514,17 +363,6 @@ final class MobileModel {
             lastTextAtMS: lastTextAtMS,
             nowMS: nowMS
         ))
-    }
-
-    private var isPeerConnected: Bool {
-        if case .connected = peerState { return true }
-        return false
-    }
-
-    var peerIndicator: IndicatorMessage? {
-        var connected = false
-        if case .connected = peerState { connected = true }
-        return IndicatorJudge.judgePeer(wasConnected: hasEverConnected, connected: connected, peerName: "Mac")
     }
 
     /// 停止直後に遅れて届いた通知は、取り込み中ではないので捨てる
@@ -597,17 +435,16 @@ final class MobileModel {
                 try await Transcriber.ensureAssets(locale: Self.locale)
                 // 準備中に停止が押されたら、マイクを開かずに終える
                 guard self.isRecording else { return }
-                let session = SessionStore.prefix(for: Date(), timeZone: .current)
                 let box = WeakBox(self)
                 // 開始前に届く通知は無いので、ここで履歴を作り直す。失敗したらcatchで元へ戻す
                 self.levelHistory = LevelHistory()
                 self.lastTextAtMS = nil
                 try await self.recorder.start(
                     locale: Self.locale,
-                    onPiece: { piece, dbfs, direction in
+                    onPiece: { piece, _, _ in
                         Task { @MainActor in
                             guard let model = box.value else { return }
-                            await model.handleFinalPiece(piece, dbfs: dbfs, direction: direction, session: session)
+                            model.handleFinalPiece(piece)
                         }
                     },
                     onLevel: { atMS, dbfs in
@@ -653,35 +490,11 @@ final class MobileModel {
         }
     }
 
-    private func handleFinalPiece(_ piece: TranscriptPiece, dbfs: Double, direction: Direction?, session: String) async {
+    /// Task 12でローカル保存につなぐまで、確定した文字は画面の一覧へ出すだけにする
+    private func handleFinalPiece(_ piece: TranscriptPiece) {
         guard !piece.text.isEmpty else { return }
         lastText = piece.text
         lastTextAtMS = Self.currentMS()
-        // seqは`PeerClient.enqueue`→`Outbox.appendAssigningSeq`が原子的に採番する（ここでは0）
-        let input = await recorder.currentInput()
-        let segment = Segment(
-            id: UUID(),
-            session: session,
-            seq: 0,
-            device: settings.deviceID,
-            deviceName: settings.deviceName,
-            owner: settings.ownerName,
-            platform: .ios,
-            source: .mic,
-            input: input,
-            start: piece.startMS,
-            end: piece.endMS,
-            text: piece.text,
-            confidence: piece.confidence,
-            levelDBFS: dbfs,
-            direction: direction
-        )
-        await peerClient?.enqueue(segment)
-        await refreshPendingCount()
-    }
-
-    private func refreshPendingCount() async {
-        pendingCount = await outbox.unacknowledgedCount
     }
 
     private static let locale = Locale(identifier: "ja-JP")

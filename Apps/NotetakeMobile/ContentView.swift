@@ -3,8 +3,6 @@ import SwiftUI
 struct ContentView: View {
     @Bindable var model: MobileModel
 
-    @State private var showPairingSheet = false
-
     var body: some View {
         NavigationStack {
             Form {
@@ -36,9 +34,6 @@ struct ContentView: View {
                             model.startRecording()
                         }
                     }
-                    Text("Macでセッションを開始してから使ってください。取り込んだ音声は時刻でMacのセッションに自動的に統合されます。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
                     if !model.lastText.isEmpty {
                         Text(model.lastText)
                             .foregroundStyle(.secondary)
@@ -50,17 +45,6 @@ struct ContentView: View {
                     TextField("名前", text: $model.settings.ownerName)
                 }
 
-                Section("ペアリング") {
-                    if model.settings.pairingCode.isEmpty {
-                        Button("Macとペアリング") { showPairingSheet = true }
-                    } else {
-                        Button("ペアリングを解除") {
-                            model.settings.pairingCode = ""
-                            model.pairingCodeDidChange()
-                        }
-                    }
-                }
-
                 if let error = model.lastError {
                     Section {
                         Text(error).foregroundStyle(.red)
@@ -68,9 +52,6 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Notetake")
-            .sheet(isPresented: $showPairingSheet) {
-                PairingSheet(model: model)
-            }
         }
     }
 }
