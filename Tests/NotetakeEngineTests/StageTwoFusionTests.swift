@@ -25,7 +25,7 @@ final class StageTwoFusionTests: XCTestCase {
         _ url: URL, model: FusionModel?, only: Set<UUID>? = nil, timeout: Duration = .seconds(5)
     ) async throws -> [UUID: FusionOutcome] {
         try await StageTwoFusion.run(
-            candidatesURL: url, model: model, glossary: Glossary(), only: only, timeout: timeout, progress: { _ in })
+            candidatesURL: url, fusion: FusionService(model: { model }), glossary: Glossary(), only: only, timeout: timeout, progress: { _ in })
     }
 
     func testFusesEveryLineAndAppendsTheResultToTheFile() async throws {
@@ -70,7 +70,7 @@ final class StageTwoFusionTests: XCTestCase {
         let calls = Box(0)
         let counting = CountingModel(inner: gate, calls: calls, cancelAfter: 2)
 
-        let task = Task { try await StageTwoFusion.run(candidatesURL: url, model: counting, glossary: Glossary(), progress: { _ in }) }
+        let task = Task { try await StageTwoFusion.run(candidatesURL: url, fusion: FusionService(model: { counting }), glossary: Glossary(), progress: { _ in }) }
         counting.attach(task)
         do {
             _ = try await task.value
@@ -193,7 +193,7 @@ final class StageTwoFusionTests: XCTestCase {
         let model = FakeFusionModel { FusionReply(text: $0.primary.text + "。", basis: .speech) }
 
         _ = try await StageTwoFusion.run(
-            candidatesURL: url, model: model, glossary: Glossary(), startTimes: [mic: 1_000, system: 9_000],
+            candidatesURL: url, fusion: FusionService(model: { model }), glossary: Glossary(), startTimes: [mic: 1_000, system: 9_000],
             progress: { _ in })
 
         let requests = await model.requests
@@ -232,7 +232,7 @@ final class StageTwoFusionTests: XCTestCase {
         let reported = Box([Double]())
 
         _ = try await StageTwoFusion.run(
-            candidatesURL: url, model: FakeFusionModel.echo(), glossary: Glossary(),
+            candidatesURL: url, fusion: FusionService(model: { FakeFusionModel.echo() }), glossary: Glossary(),
             progress: { fraction in reported.update { $0.append(fraction) } })
 
         XCTAssertEqual(reported.value, [1])

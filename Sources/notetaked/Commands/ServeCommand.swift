@@ -99,9 +99,8 @@ struct Serve: AsyncParsableCommand {
         let stdioControl = StdioControl()
         let glossaryURL = glossaryPath.map { URL(fileURLWithPath: $0) } ?? GlossaryStore.defaultURL
         let glossaryProvider = Self.glossaryProvider(glossaryURL: glossaryURL, owner: owner, outputDirectory: outputURL)
-        let fusionModel = SharedFusionModel()
-        let fusionGate = FusionGate()
-        if fusionModel.current() == nil {
+        let fusion = FusionService(model: { FoundationModelFuser.makeIfAvailable() })
+        if !(await fusion.modelAvailable()) {
             startupLogs.append(
                 "合成のmodelが使えないため、合成なしで動かす（全ての発話をL1のまま残す）: "
                     + (FoundationModelFuser.unavailabilityReason() ?? "理由不明"))
@@ -120,13 +119,13 @@ struct Serve: AsyncParsableCommand {
                 now: Date.init,
                 sleep: { try await Task.sleep(for: .seconds($0)) },
                 emit: { await stdioControl.send($0) },
-                fusionModel: { fusionModel.current() }, glossary: glossaryProvider, fusionGate: fusionGate))
+                fusion: fusion, glossary: glossaryProvider))
         let session = ServeSession(
             outputDirectory: outputURL, owner: owner, sourceOption: sourceOption,
             locale: selectedLocale, control: stdioControl, device: device,
             archive: archive, finalizer: finalizer, inputDeviceUID: inputDeviceUID,
             liveConfig: ServeSession.LiveConfig(
-                mode: liveMode, model: { fusionModel.current() }, gate: fusionGate, glossary: glossaryProvider))
+                mode: liveMode, fusion: fusion, glossary: glossaryProvider))
 
         await stdioControl.send(
             .status(StatusEvent(recording: false, sources: [], outputDirectory: outputURL.path)))

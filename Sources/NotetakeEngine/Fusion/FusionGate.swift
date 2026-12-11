@@ -8,7 +8,7 @@ import Foundation
 /// - 通すのは「要求の受付」だけ。timeoutした後もmodelの`fuse`は取り消しに応じずに残ることがあり、
 ///   gateはそれを待たない。待つと、応答しないmodel1つで以後の要求が全てtimeoutするため。
 ///   そのため、残った呼び出しと次の要求が重なりうる（重ならないのは、timeoutしなかった呼び出しの間だけ）
-public actor FusionGate {
+actor FusionGate {
     private struct Waiter {
         var id: UUID
         var continuation: CheckedContinuation<Bool, Never>
@@ -19,21 +19,21 @@ public actor FusionGate {
     private var liveWaiters: [Waiter] = []
     private var stageTwoWaiters: [Waiter] = []
 
-    public init() {}
+    init() {}
 
     /// ライブの待ち行列へ要求が入った。二段目はこれが0に戻るまで進まない
-    public func liveDemandAdded(_ count: Int = 1) {
+    func liveDemandAdded(_ count: Int = 1) {
         liveDemand += count
     }
 
     /// ライブの要求が終わった（結果を出した・諦めた）
-    public func liveDemandSettled(_ count: Int = 1) {
+    func liveDemandSettled(_ count: Int = 1) {
         liveDemand = max(0, liveDemand - count)
         grantNext()
     }
 
     /// ライブの1件を、他の経路が走っていない間に実行する
-    public func runLive<T: Sendable>(_ body: @Sendable () async -> T) async -> T {
+    func runLive<T: Sendable>(_ body: @Sendable () async -> T) async -> T {
         // ライブの待ちは取り消さないので、acquireは必ずtrueで戻る
         _ = await acquire(.live, id: UUID())
         defer { release() }
@@ -41,7 +41,7 @@ public actor FusionGate {
     }
 
     /// 二段目の1件を、ライブが空いている間に実行する。待っている間に取り消されたら`CancellationError`
-    public func runStageTwo<T: Sendable>(_ body: @Sendable () async -> T) async throws -> T {
+    func runStageTwo<T: Sendable>(_ body: @Sendable () async -> T) async throws -> T {
         let id = UUID()
         let granted = await withTaskCancellationHandler {
             await acquire(.stageTwo, id: id)

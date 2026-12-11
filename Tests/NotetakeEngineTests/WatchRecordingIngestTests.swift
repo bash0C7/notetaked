@@ -115,7 +115,7 @@ final class WatchRecordingIngestTests: XCTestCase {
     }
 
     private func makeRig(
-        fusion: SharedFusion = SharedFusion(model: { nil }), clock: Clock? = nil,
+        fusion: FusionService = FusionService(model: { nil }), clock: Clock? = nil,
         failOpen: (@Sendable () -> Bool)? = nil, pending: Flag = Flag(), fault: WriteFault = WriteFault()
     ) -> Rig {
         let late = LateAppends()
@@ -680,7 +680,7 @@ final class WatchRecordingIngestTests: XCTestCase {
 
     func testTheMicAndWatchRecordingsRunAtTheSameTimeAndBothWriteTheirTimedRecords() async throws {
         let model = FakeFusionModel { request in FusionReply(text: request.primary.text + "。", basis: .speech) }
-        let shared = SharedFusion(model: { model })
+        let shared = FusionService(model: { model })
         let rig = makeRig(fusion: shared)
 
         // mic側のpipelineを、Watchの小片を処理している間も動かし続ける

@@ -36,7 +36,7 @@ final class MobileFinalizer {
     private(set) var revision = 0
 
     private let engine: StandaloneFinalizer
-    private let gate: FusionGate
+    private let fusion: FusionService
     private let documents: URL
     /// 確定し直しの依頼の印を書いている間（順番待ちへ入る前）の収録
     private var requesting: Set<String> = []
@@ -52,13 +52,13 @@ final class MobileFinalizer {
     private let continued = ContinuedProcessingBridge()
 
     /// - Parameters:
-    ///   - gate: ライブの合成と二段目がmodelを同時に呼ばないための、app全体で1つの`FusionGate`
+    ///   - fusion: ライブの合成と二段目・整形が共有する、app全体で1つの`FusionService`
     ///   - isRecordingOpen: 収録がまだ開いているか（マイクで収録中・Watchの小片が届き続ける）。
     ///     開いている収録は、仕事を始める時点で見送る
-    init(gate: FusionGate, isRecordingOpen: @escaping @Sendable (String) async -> Bool) {
+    init(fusion: FusionService, isRecordingOpen: @escaping @Sendable (String) async -> Bool) {
         let documents = MobileRecordingStore.documentsDirectory()
         self.documents = documents
-        self.gate = gate
+        self.fusion = fusion
         self.isRecordingOpen = isRecordingOpen
         engine = StandaloneFinalizer(
             configuration: .init(
@@ -68,13 +68,13 @@ final class MobileFinalizer {
                         locale: Locale(identifier: "ja-JP"), glossary: glossary, mode: .dual, owner: info.owner,
                         log: { Diag.log("finalize: \($0)") }, notice: notice)
                 },
-                fusionModel: { FoundationModelFuser.makeIfAvailable() },
+                fusion: fusion,
                 glossary: { owner in
                     GlossaryBuilder.load(
                         glossaryURL: GlossaryStore.defaultURL, owner: owner, outputDirectory: documents
                     ) { Diag.log("glossary: \($0)") }
                 },
-                gate: gate, isRecordingOpen: isRecordingOpen))
+                isRecordingOpen: isRecordingOpen))
         continued.owner = self
     }
 
@@ -362,14 +362,14 @@ final class MobileFinalizer {
         polishing[prefix] = "準備中"
         polishErrors[prefix] = nil
         let documents = documents
-        let gate = gate
+        let fusion = fusion
         Task { @MainActor [self] in
             do {
                 try await Polisher.polishFile(
                     timedURL: SessionFiles.timedURL(prefix: prefix, directory: documents),
                     outputURL: Polisher.polishedURL(prefix: prefix, directory: documents),
                     // 二段目と同じ規則でライブの合成を優先し、modelを同時に呼ばない
-                    gate: gate,
+                    fusion: fusion,
                     progress: { done, total in
                         Task { @MainActor in
                             if self.polishing[prefix] != nil { self.polishing[prefix] = "\(done)/\(total)" }

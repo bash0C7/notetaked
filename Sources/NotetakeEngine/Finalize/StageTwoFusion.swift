@@ -12,19 +12,21 @@ public enum StageTwoFusion {
     /// 合成の結果を行ごとに`candidates.jsonl`へ追記し、全行の結果を返す。
     /// 結果のある行は読み直すだけでmodelを呼ばないので、途中で落ちた後の再実行は続きから始まる。
     /// ただし`.kept(.unavailable)`の結果は、modelがあれば合成し直す（modelが無かった時の暫定の結果のため）。
-    /// - Parameter model: nilなら（Apple Intelligenceが無効）modelを呼ばず、合成していない行を`.kept(.unavailable)`にする
+    /// - Parameter fusion: 端末で1つの合成の入口。modelが無ければ（Apple Intelligenceが無効）modelを呼ばず、
+    ///   合成していない行を`.kept(.unavailable)`にする。1件ずつ、ライブの合成と譲り合う（ライブの待ち行列が空の時だけ進む）。
+    ///   待つ間に取り消されたら`CancellationError`
     /// - Parameter only: 指定すれば、その発話の行だけを扱う（確定し直しで置き換わった古い行を合成しない）
     /// - Parameter startTimes: 発話の時系列順に使う、発話ごとの共通の時刻。無い発話は候補の`startMS`
     ///   （sourceごとの音声先頭からのms）で並べる。mic / systemは音声の始点が違うので、呼び出し側が
     ///   取り込み済みの壁時計の時刻を渡す
     /// - Parameter timeout: 1件ごとのmodelの待ち
-    /// - Parameter gate: 渡すと、ライブの合成と1件ずつ譲り合う（ライブの待ち行列が空の時だけ進む）。待つ間に取り消されたら`CancellationError`
     /// - Parameter progress: 結果が出た行の割合（0...1）。済んでいる行は数えない
     public static func run(
-        candidatesURL: URL, model: FusionModel?, glossary: Glossary, only: Set<UUID>? = nil,
-        startTimes: [UUID: Int64] = [:], timeout: Duration = .seconds(10), gate: FusionGate? = nil,
+        candidatesURL: URL, fusion: FusionService, glossary: Glossary, only: Set<UUID>? = nil,
+        startTimes: [UUID: Int64] = [:], timeout: Duration = .seconds(10),
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> [UUID: FusionOutcome] {
+        let model = await fusion.currentModel()
         let lines = try CandidatesFile.read(from: candidatesURL).filter { only?.contains($0.utterance) ?? true }
         // 文脈は発話の時系列順。2つのsourceの行が混ざっていても、直前の発話を並べられる
         func time(_ line: CandidatesLine) -> Int64 { startTimes[line.utterance] ?? line.primary.startMS }
@@ -42,8 +44,8 @@ public enum StageTwoFusion {
             } else {
                 try Task.checkCancellation()
                 outcome = try await fuse(
-                    line, model: model, context: Array(sentences.suffix(contextLimit)), glossary: glossary,
-                    timeout: timeout, gate: gate)
+                    line, model: model, fusion: fusion, context: Array(sentences.suffix(contextLimit)),
+                    glossary: glossary, timeout: timeout)
                 var fused = line
                 fused.fused = outcome.candidateFusion
                 try CandidatesFile.append(fused, to: candidatesURL)
@@ -69,13 +71,12 @@ public enum StageTwoFusion {
     }
 
     private static func fuse(
-        _ line: CandidatesLine, model: FusionModel?, context: [String], glossary: Glossary, timeout: Duration,
-        gate: FusionGate?
+        _ line: CandidatesLine, model: FusionModel?, fusion: FusionService, context: [String], glossary: Glossary,
+        timeout: Duration
     ) async throws -> FusionOutcome {
         guard let model else { return .kept(reason: .unavailable) }
         let request = FusionRequest(
             primary: line.primary, secondaries: line.secondaries, context: context, glossary: glossary.all)
-        guard let gate else { return await FusionExecution.outcome(model: model, request: request, timeout: timeout) }
-        return try await gate.runStageTwo { await FusionExecution.outcome(model: model, request: request, timeout: timeout) }
+        return try await fusion.runStageTwo { await FusionExecution.outcome(model: model, request: request, timeout: timeout) }
     }
 }

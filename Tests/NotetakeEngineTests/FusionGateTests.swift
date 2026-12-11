@@ -123,50 +123,49 @@ final class FusionGateTests: XCTestCase {
         XCTAssertEqual(value, 2)
     }
 
-    func testWorkerAndStageTwoShareOneGateSoTheModelIsNeverCalledConcurrently() async throws {
+    func testLiveFusionAndStageTwoShareOneGateSoTheModelIsNeverCalledConcurrently() async throws {
         let model = OverlapProbeModel()
-        let gate = FusionGate()
+        let fusion = FusionService(model: { model })
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("gate-\(UUID().uuidString).jsonl")
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         try CandidatesFile.write(
             [CandidatesLine(utterance: UUID(), primary: candidate("二段目の行"))], to: url)
-        let worker = FusionWorker(model: model, gate: gate)
-        let collected = Task { var n = 0; for await _ in worker.outcomes { n += 1 }; return n }
+        let delivered = DeliveryLog()
 
-        await worker.submit(id: UUID(), request: FusionRequest(primary: candidate("ライブの行")), priority: .mic)
+        await fusion.submit(
+            id: UUID(), request: FusionRequest(primary: candidate("ライブの行")), priority: .mic,
+            deliver: { _ in await delivered.add() })
         await model.waitForCalls(1)
         // ライブがmodelの中にいる間に二段目を始める。二段目はライブが終わるまでmodelを呼べない
         let stage = Task {
-            try await StageTwoFusion.run(
-                candidatesURL: url, model: model, glossary: Glossary(), gate: gate, progress: { _ in })
+            try await StageTwoFusion.run(candidatesURL: url, fusion: fusion, glossary: Glossary(), progress: { _ in })
         }
         try await Task.sleep(for: .milliseconds(100))
         await model.openGate()
-        await worker.finish()
         _ = try await stage.value
-        let count = await collected.value
+        await delivered.wait(for: 1)
         let maxConcurrent = await model.maxConcurrent
-        XCTAssertEqual(count, 1)
         XCTAssertEqual(maxConcurrent, 1)
     }
 
     func testStageTwoDoesNotStartUntilTheLiveQueueIsEmpty() async throws {
         let model = OverlapProbeModel()
-        let gate = FusionGate()
+        let fusion = FusionService(model: { model })
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("gate-\(UUID().uuidString).jsonl")
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         try CandidatesFile.write(
             [CandidatesLine(utterance: UUID(), primary: candidate("二段目の行"))], to: url)
-        let worker = FusionWorker(model: model, gate: gate)
-        let collected = Task { for await _ in worker.outcomes {} }
+        let delivered = DeliveryLog()
 
         // ライブを2件積む。1件目がmodelの中で止まっている間に、二段目を始める
-        await worker.submit(id: UUID(), request: FusionRequest(primary: candidate("ライブ1")), priority: .mic)
-        await worker.submit(id: UUID(), request: FusionRequest(primary: candidate("ライブ2")), priority: .mic)
+        for text in ["ライブ1", "ライブ2"] {
+            await fusion.submit(
+                id: UUID(), request: FusionRequest(primary: candidate(text)), priority: .mic,
+                deliver: { _ in await delivered.add() })
+        }
         await model.waitForCalls(1)
         let stage = Task {
-            try await StageTwoFusion.run(
-                candidatesURL: url, model: model, glossary: Glossary(), gate: gate, progress: { _ in })
+            try await StageTwoFusion.run(candidatesURL: url, fusion: fusion, glossary: Glossary(), progress: { _ in })
         }
         await model.releaseOne()
         // ライブの2件目はmodelへ渡る。二段目はまだ（待ち行列が空になるまで）modelを呼べない
@@ -175,9 +174,8 @@ final class FusionGateTests: XCTestCase {
         let calls = await model.requests
         XCTAssertEqual(calls.map(\.primary.text), ["ライブ1", "ライブ2"])
         await model.openGate()
-        await worker.finish()
         _ = try await stage.value
-        await collected.value
+        await delivered.wait(for: 2)
         let all = await model.requests
         XCTAssertEqual(all.map(\.primary.text), ["ライブ1", "ライブ2", "二段目の行"])
     }

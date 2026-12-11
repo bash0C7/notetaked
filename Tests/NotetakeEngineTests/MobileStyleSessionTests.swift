@@ -4,7 +4,7 @@ import XCTest
 
 @testable import NotetakeEngine
 
-/// iPhoneの単独収録と同じ組み立て（`LiveSessionPipeline` + `SharedFusion` + `DualLiveTranscriber`）を、
+/// iPhoneの単独収録と同じ組み立て（`LiveSessionPipeline` + `FusionService` + `DualLiveTranscriber`）を、
 /// 偽の認識で回す。Speechが使えないiOSシミュレーターでも走る。本物のSpeechの経路は`DualLiveTranscriberSpeechTests`が持つ
 final class MobileStyleSessionTests: XCTestCase {
     private actor EventCollector {
@@ -66,7 +66,7 @@ final class MobileStyleSessionTests: XCTestCase {
 
     private func makeRig(
         prefix: String = "2026-12-11_153045-iphone", source: Source = .mic, platform: Platform = .ios,
-        priority: FusionQueuePolicy.Priority = .mic, fusion: SharedFusion,
+        priority: FusionQueuePolicy.Priority = .mic, fusion: FusionService,
         drainTimeout: Duration = .seconds(5),
         direction: (@Sendable (Int64, Int64) async -> Direction?)? = nil,
         prepareCapture: (URL) throws -> Void = { _ in }
@@ -110,7 +110,7 @@ final class MobileStyleSessionTests: XCTestCase {
 
     func testAnUtteranceIsKeptAsRawAudioLiveTextAndTimedRecordsThenOverwrittenByTheFusedSentence() async throws {
         let model = fusing(to: "こんにちは。")
-        let rig = try await makeRig(fusion: SharedFusion(model: { model }))
+        let rig = try await makeRig(fusion: FusionService(model: { model }))
 
         await speak(rig, text: "こんにちは", dictation: "こんにちは。")
         let overwritten = await rig.collector.waitUntil { events in
@@ -163,7 +163,7 @@ final class MobileStyleSessionTests: XCTestCase {
     }
 
     func testWithoutAFusionModelTheUtteranceStaysL1AndTheReasonIsRecorded() async throws {
-        let rig = try await makeRig(fusion: SharedFusion(model: { nil }))
+        let rig = try await makeRig(fusion: FusionService(model: { nil }))
 
         await speak(rig, text: "こんにちは", dictation: "こんにちは。")
         await rig.pipeline.stop()
@@ -178,7 +178,7 @@ final class MobileStyleSessionTests: XCTestCase {
 
     func testStopReturnsWithoutWaitingForFusionAndTheLateResultIsAppliedToTheClosedRecording() async throws {
         let model = FakeFusionModel(gateOpen: false) { _ in FusionReply(text: "こんにちは。", basis: .mixed) }
-        let rig = try await makeRig(fusion: SharedFusion(model: { model }))
+        let rig = try await makeRig(fusion: FusionService(model: { model }))
 
         await speak(rig, text: "こんにちは", dictation: "こんにちは。")
         await model.waitForCalls(1)
@@ -203,7 +203,7 @@ final class MobileStyleSessionTests: XCTestCase {
 
     func testResultsThatMissTheDrainDeadlineAreDroppedAndTheRecordingClosesAsL1() async throws {
         let model = FakeFusionModel(gateOpen: false) { _ in FusionReply(text: "こんにちは。", basis: .mixed) }
-        let rig = try await makeRig(fusion: SharedFusion(model: { model }), drainTimeout: .milliseconds(100))
+        let rig = try await makeRig(fusion: FusionService(model: { model }), drainTimeout: .milliseconds(100))
 
         await speak(rig, text: "こんにちは", dictation: "こんにちは。")
         await model.waitForCalls(1)
@@ -223,7 +223,7 @@ final class MobileStyleSessionTests: XCTestCase {
         let model = FakeFusionModel { request in
             FusionReply(text: request.primary.text + "。", basis: .speech)
         }
-        let shared = SharedFusion(model: { model })
+        let shared = FusionService(model: { model })
         let mic = try await makeRig(prefix: "2026-12-11_153045-iphone", fusion: shared)
         let watch = try await makeRig(
             prefix: "2026-12-11_153100-watch", source: .watch, platform: .watchos, priority: .watch, fusion: shared)
@@ -253,7 +253,7 @@ final class MobileStyleSessionTests: XCTestCase {
     func testDirectionsAreAttachedToTheUtteranceAndAppendedToTheRawAudioMeta() async throws {
         let direction = Direction(azimuthDeg: 90, confidence: 0.8)
         let rig = try await makeRig(
-            fusion: SharedFusion(model: { nil }),
+            fusion: FusionService(model: { nil }),
             direction: { start, end in start == 1_000_000 && end == 1_001_000 ? direction : nil })
 
         let first = await rig.pipeline.feed(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000)
@@ -270,7 +270,7 @@ final class MobileStyleSessionTests: XCTestCase {
     }
 
     func testAFailureToWriteRawAudioIsReportedOnceAsAnErrorAndNothingIsFedToTheRecognizer() async throws {
-        let rig = try await makeRig(fusion: SharedFusion(model: { nil }))
+        let rig = try await makeRig(fusion: FusionService(model: { nil }))
         // 満杯のディスクの代わりに、書き込みの直前で失敗させる
         await rig.pipeline.setWriteFault { throw CocoaError(.fileWriteOutOfSpace) }
 
@@ -289,7 +289,7 @@ final class MobileStyleSessionTests: XCTestCase {
     }
 
     func testTheLogNeverCarriesTheUtteranceText() async throws {
-        let rig = try await makeRig(fusion: SharedFusion(model: { nil }))
+        let rig = try await makeRig(fusion: FusionService(model: { nil }))
 
         // 音声を流す前に確定が届くと、時刻の基準点が無く発話を出せない
         await rig.speech.emit("秘密の話", 0, 1_000, final: true)
@@ -307,7 +307,7 @@ final class MobileStyleSessionTests: XCTestCase {
     }
 
     func testAnInputDeviceChangeIsRecordedFromTheNextAudio() async throws {
-        let rig = try await makeRig(fusion: SharedFusion(model: { nil }))
+        let rig = try await makeRig(fusion: FusionService(model: { nil }))
         await rig.pipeline.feed(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000)
         let headset = InputDevice(name: "ヘッドセット", uid: "headset", spatial: false)
 
@@ -332,21 +332,20 @@ final class MobileStyleSessionTests: XCTestCase {
                 configuration: .init(
                     prefix: "p", outputDirectory: root, captureDirectory: root, deviceID: "d", deviceName: "n",
                     owner: "私", input: input),
-                transcriber: transcriber, fusion: SharedFusion(model: { nil }))
+                transcriber: transcriber, fusion: FusionService(model: { nil }))
         ) { error in
             XCTAssertEqual(error as? LiveSessionPipelineError, .unsupportedSampleRate(48_000))
         }
     }
 
-    func testTheSharedFusionStartsFusingOnceTheModelBecomesAvailable() async throws {
+    func testTheFusionServiceStartsFusingOnceTheModelBecomesAvailable() async throws {
         let model = fusing(to: "こんにちは。")
         let box = ModelBox()
-        let shared = SharedFusion(model: { box.model })
+        let shared = FusionService(model: { box.model })
         let available = await shared.modelAvailable()
         XCTAssertFalse(available)
 
         box.model = model
-        await shared.refreshModel()
 
         let nowAvailable = await shared.modelAvailable()
         XCTAssertTrue(nowAvailable)

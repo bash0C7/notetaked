@@ -66,7 +66,7 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
                 prefix: prefix, outputDirectory: documents,
                 captureDirectory: captureRoot.appendingPathComponent(prefix, isDirectory: true), source: .mic,
                 platform: .ios, deviceID: "iphone-1", deviceName: "テストのiPhone", owner: owner, input: input),
-            transcriber: transcriber, fusion: SharedFusion(model: { nil }))
+            transcriber: transcriber, fusion: FusionService(model: { nil }))
         try await pipeline.begin()
         for (index, text) in ["いち", "に"].enumerated() {
             await pipeline.feed(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000 + Int64(index) * 1_000)
@@ -85,7 +85,7 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
     ) -> StandaloneFinalizer {
         StandaloneFinalizer(
             configuration: .init(
-                captureRoot: captureRoot, outputDirectory: documents, engines: engines, fusionModel: { model },
+                captureRoot: captureRoot, outputDirectory: documents, engines: engines, fusion: FusionService(model: { model }),
                 glossary: glossary, now: now, isRecordingOpen: isRecordingOpen))
     }
 
@@ -584,24 +584,29 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
             return chunk.body.map { (speaker: $0.speaker, text: $0.text) }
         }
 
-        // gateを渡さなければ、待たずに終わる（Macの`notetaked polish`と同じ）
+        // 合成の入口を渡さなければ、待たずに終わる（Macの`notetaked polish`と同じ）
         _ = try await Polisher.polishFile(
-            timedURL: timedURL, outputURL: outputURL, maxCharacters: 4_000, timeZone: .current, gate: nil,
+            timedURL: timedURL, outputURL: outputURL, maxCharacters: 4_000, timeZone: .current, fusion: nil,
             polishChunk: polishChunk, progress: { _, _ in }, log: { _ in })
         XCTAssertGreaterThan(chunks.value, 0)
         let withoutGate = chunks.value
 
-        let gate = FusionGate()
-        await gate.liveDemandAdded()
+        // ライブの要求を1件、modelの中で止めておく（待ち行列が空にならない間、整形は進めない）
+        let live = FakeFusionModel.echo(gateOpen: false)
+        let fusion = FusionService(model: { live })
+        await fusion.submit(
+            id: UUID(), request: FusionRequest(primary: FusionCandidate(engine: .speech, text: "ライブ", startMS: 0, endMS: 1_000)),
+            priority: .mic, deliver: { _ in })
+        await live.waitForCalls(1)
         let task = Task {
             try await Polisher.polishFile(
-                timedURL: timedURL, outputURL: outputURL, maxCharacters: 4_000, timeZone: .current, gate: gate,
+                timedURL: timedURL, outputURL: outputURL, maxCharacters: 4_000, timeZone: .current, fusion: fusion,
                 polishChunk: polishChunk, progress: { _, _ in }, log: { _ in })
         }
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(chunks.value, withoutGate, "ライブの合成が待っている間は、整形のchunkを進めない")
 
-        await gate.liveDemandSettled()
+        await live.openGate()
         _ = try await task.value
         XCTAssertEqual(chunks.value, withoutGate * 2)
     }
@@ -611,10 +616,10 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         let timedURL = documents.appendingPathComponent("\(prefix).timed.jsonl")
         let outputURL = documents.appendingPathComponent("\(prefix).polished.md")
         let logs = NoticeLog()
-        let gate = FusionGate()
+        let fusion = FusionService(model: { nil })
 
         _ = try await Polisher.polishFile(
-            timedURL: timedURL, outputURL: outputURL, maxCharacters: 4_000, timeZone: .current, gate: gate,
+            timedURL: timedURL, outputURL: outputURL, maxCharacters: 4_000, timeZone: .current, fusion: fusion,
             chunkTimeout: .milliseconds(100),
             polishChunk: { _, _ in
                 try? await Task.sleep(for: .seconds(60))
@@ -626,7 +631,7 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         XCTAssertFalse(polished.contains("整形したはずの文"))
         XCTAssertTrue(logs.all.contains { $0.contains("timed out") })
         // gateを握ったままにしない: ライブの合成が空いたgateをすぐ使える
-        let granted = try await gate.runStageTwo { true }
+        let granted = try await fusion.runStageTwo { true }
         XCTAssertTrue(granted)
     }
     #endif

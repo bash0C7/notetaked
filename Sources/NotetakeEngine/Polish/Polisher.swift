@@ -80,20 +80,20 @@ public enum Polisher {
 
     /// `<prefix>.timed.jsonl`を整形して`outputURL`（`<prefix>.polished.md`）へ原子的に書く。
     /// 発話が無ければ空のファイルを書く。chunkの整形に失敗した部分・`chunkTimeout`を過ぎた部分は原文のまま残る（`PolishChunker.merge`）
-    /// - Parameter gate: 渡すと、chunkごとの呼び出しを二段目の合成と同じ規則で`FusionGate`に通す（ライブの合成を優先し、
+    /// - Parameter fusion: 渡すと、chunkごとの呼び出しを二段目の合成と同じ規則で`FusionService`に通す（ライブの合成を優先し、
     ///   modelを同時に呼ばない。iPhoneはライブと同じprocess・同じmodelのため）。nilなら（Macの`notetaked polish`）
-    ///   gateを通さず、従来と同じに動く
+    ///   譲り合わず、従来と同じに動く
     /// - Parameter progress: 終えたchunk数と全chunk数
     @discardableResult
     public static func polishFile(
         timedURL: URL, outputURL: URL, maxCharacters: Int = PolishChunker.defaultMaxCharacters,
-        timeZone: TimeZone = .current, gate: FusionGate? = nil, chunkTimeout: Duration = Polisher.chunkTimeout,
+        timeZone: TimeZone = .current, fusion: FusionService? = nil, chunkTimeout: Duration = Polisher.chunkTimeout,
         progress: @Sendable (Int, Int) -> Void = { _, _ in },
         log: @escaping @Sendable (String) -> Void = Polisher.writeToStandardError
     ) async throws -> URL {
         if let reason = availabilityError() { throw PolishError.unavailable(reason) }
         return try await polishFile(
-            timedURL: timedURL, outputURL: outputURL, maxCharacters: maxCharacters, timeZone: timeZone, gate: gate,
+            timedURL: timedURL, outputURL: outputURL, maxCharacters: maxCharacters, timeZone: timeZone, fusion: fusion,
             chunkTimeout: chunkTimeout,
             polishChunk: { chunk, index in await polish(chunk: chunk, index: index, log: log) }, progress: progress,
             log: log)
@@ -101,7 +101,7 @@ public enum Polisher {
 
     /// chunkの整形を差し替えられる版（modelを使えない環境のテスト用）
     static func polishFile(
-        timedURL: URL, outputURL: URL, maxCharacters: Int, timeZone: TimeZone, gate: FusionGate?,
+        timedURL: URL, outputURL: URL, maxCharacters: Int, timeZone: TimeZone, fusion: FusionService?,
         chunkTimeout: Duration = Polisher.chunkTimeout,
         polishChunk: @escaping @Sendable (PolishChunk, Int) async -> [(speaker: String, text: String)]?,
         progress: @Sendable (Int, Int) -> Void, log: @escaping @Sendable (String) -> Void
@@ -125,7 +125,7 @@ public enum Polisher {
             try Task.checkCancellation()
             log("polish: chunk \(offset + 1)/\(chunks.count)")
             let index = offset + 1
-            // 時間切れはgateの中で数える（gateを握ったままにしない）。nilは失敗と同じく、整形前の文のまま残る
+            // 時間切れは譲り合いの中で数える（gateを握ったままにしない）。nilは失敗と同じく、整形前の文のまま残る
             let bounded: @Sendable () async -> [(speaker: String, text: String)]? = {
                 let result = await ChunkRace.run(timeout: chunkTimeout) { await polishChunk(chunk, index) }
                 if case .timedOut = result {
@@ -134,8 +134,8 @@ public enum Polisher {
                 }
                 return result.value ?? nil
             }
-            if let gate {
-                outputs.append(try await gate.runStageTwo { await bounded() })
+            if let fusion {
+                outputs.append(try await fusion.runStageTwo { await bounded() })
             } else {
                 outputs.append(await bounded())
             }

@@ -2,10 +2,10 @@ import Foundation
 import NotetakeCore
 import NotetakeEngine
 
-/// iPhoneの収録ごとのライブ処理（`LiveSessionPipeline`）を作り、app全体で1本の合成の待ち行列（`SharedFusion`）を持つ。
+/// iPhoneの収録ごとのライブ処理（`LiveSessionPipeline`）を作り、app全体で1つの合成の入口（`FusionService`）を持つ。
 /// mic収録の要求は`.mic`、Watch収録の要求は`.watch`の優先度で同じ待ち行列へ入る。
 /// Watch収録は別の`LiveSessionPipeline`をここから同時に作って動かす（`WatchRecordingIngest`が呼ぶ）。
-/// `gate`は収録後の二段目（L3）と、modelの呼び出しを譲り合うためのもの
+/// 収録後の二段目（L3）と整形も同じ`fusion`を通るので、modelはappで1つになり、modelの呼び出しは譲り合う
 @available(iOS 26, *)
 final class MobileLivePipeline: Sendable {
     /// 2系統の認識の資材を用意できなかった時などに、収録を始める前に利用者へ伝える文
@@ -14,13 +14,7 @@ final class MobileLivePipeline: Sendable {
         var notices: [String]
     }
 
-    let gate = FusionGate()
-    let fusion: SharedFusion
-
-    init() {
-        let gate = gate
-        fusion = SharedFusion(model: { FoundationModelFuser.makeIfAvailable() }, gate: gate)
-    }
+    let fusion = FusionService(model: { FoundationModelFuser.makeIfAvailable() })
 
     /// 認識の資材を用意し、系統の数を決める。Sの資材が用意できなければ投げる。
     /// Dの資材が用意できなければ`.single`で始める。合成のmodelが使えなければ、合成なし（L1のまま）で動く
@@ -34,7 +28,6 @@ final class MobileLivePipeline: Sendable {
             mode = .single
             notices.append("Dの資材を用意できないため、Sだけでライブの文字起こしをする: \(error)")
         }
-        await fusion.refreshModel()
         if !(await fusion.modelAvailable()) {
             notices.append(
                 "合成のmodelが使えないため、合成なしで動かす（全ての発話をL1のまま残す）: "

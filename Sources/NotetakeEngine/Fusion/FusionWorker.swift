@@ -45,8 +45,13 @@ public actor FusionWorker {
 
     /// - Parameter model: nilなら（Apple Intelligenceが無効）全ての要求を`.kept(.unavailable)`にする
     /// - Parameter timeout: 1件ごとのmodelの待ち。応答しないmodelで`finish()`が戻らなくならないようにする
-    /// - Parameter gate: 他の経路（収録後の二段目）とmodelの呼び出しを直列にする。nilなら譲り合わない
-    public init(model: FusionModel?, capacity: Int = 3, timeout: Duration = .seconds(10), gate: FusionGate? = nil) {
+    public init(model: FusionModel?, capacity: Int = 3, timeout: Duration = .seconds(10)) {
+        self.init(model: model, capacity: capacity, timeout: timeout, gate: nil)
+    }
+
+    /// - Parameter gate: 他の経路（収録後の二段目）とmodelの呼び出しを直列にする。nilなら譲り合わない。
+    ///   使うのは`FusionService`だけで、外からは`FusionService`を通す
+    init(model: FusionModel?, capacity: Int = 3, timeout: Duration = .seconds(10), gate: FusionGate?) {
         self.model = model
         self.timeout = timeout
         self.gate = gate

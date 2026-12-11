@@ -26,21 +26,13 @@ actor ServeSession {
     struct LiveConfig: Sendable {
         /// 認識の系統。Dの資材を用意できなければ`.single`
         var mode: DualLiveTranscriber.Mode = .dual
-        /// 合成のmodel。nilなら（Apple Intelligenceが無効）全ての発話を`.kept(.unavailable)`にする。収録の始めに引く
-        var model: @Sendable () -> FusionModel? = { nil }
-        /// 収録後の二段目と、modelの呼び出しを譲り合うgate
-        var gate: FusionGate?
+        /// 端末で1つの合成の入口。serveの寿命で1つなので、区切りの後も直前の発話の文脈が続く。
+        /// modelが無ければ（Apple Intelligenceが無効）全ての発話を`.kept(.unavailable)`にする
+        var fusion = FusionService(model: { nil })
         /// 合成へ渡す用語集。収録の始めに引く（過去の話者の名前を、次の収録から反映するため）
         var glossary: @Sendable () -> Glossary = { Glossary() }
         /// 収録を閉じる時に、残った合成を待つ上限。応答しないmodelで、停止や区切りが長引かないようにする
         var drainTimeout: Duration = .seconds(5)
-    }
-
-    /// 1回の収録の、ライブの合成
-    private struct FusionRun {
-        let prefix: String
-        let worker: FusionWorker
-        let consumer: Task<Void, Never>
     }
 
     private struct LiveStream {
@@ -74,7 +66,10 @@ actor ServeSession {
     private var reconciler = Reconciler()
     private var seq = 0
     private var live: [LiveStream] = []
-    private var fusionRun: FusionRun?
+    /// 合成の結果を待っている要求（収録のprefixごと）。結果が届くか、閉じた収録の待ちを締め切ると外す
+    private var waitingFusions: [String: Set<UUID>] = [:]
+    /// 閉じた収録の、残りの結果が出そろうのを待っている`drainFusion`
+    private var fusionDrainWaiters: [String: CheckedContinuation<Void, Never>] = [:]
     /// 閉じた収録の、届いていない合成の結果の受け皿と、その片付けのTask（収録ごと）
     private var closing = ClosingFusions()
     private var closingTasks: [String: Task<Void, Never>] = [:]
@@ -290,15 +285,6 @@ actor ServeSession {
         captureWatcher.beginRecording(keepingSnapshot: keepingCapture)
         fusion = LiveFusion()
         liveGlossary = glossary
-        // 結果の受け取りより先に、合成の受け口を用意する（受け取りが先に動くと、確定済みの発話の合成を落とす）
-        let worker = FusionWorker(model: liveConfig.model(), gate: liveConfig.gate)
-        fusionRun = FusionRun(
-            prefix: prefix, worker: worker,
-            consumer: Task { [weak self] in
-                for await result in worker.outcomes {
-                    await self?.handleFusion(id: result.id, outcome: result.outcome, prefix: prefix)
-                }
-            })
         // 新しい収録の`.status`を、結果の受け取りより先に送る。後だと、最初の発話の`.utterance`が先に届き、
         // 画面が新しい収録の始まりを知らないまま、その発話を表示から落とす
         await control.send(.status(statusEvent()))
@@ -379,15 +365,25 @@ actor ServeSession {
 
     /// micの要求をsystem音声より先に処理する（待ち行列の優先度）
     private func submitFusion(id: UUID, primary: FusionCandidate, secondaries: [FusionCandidate], source: Source) async {
-        guard fusion.isWaiting(id: id), let run = fusionRun else { return }
+        guard fusion.isWaiting(id: id), let prefix = currentPrefix else { return }
         let request = FusionRequest(primary: primary, secondaries: secondaries, glossary: liveGlossary.all)
-        await run.worker.submit(id: id, request: request, priority: source == .mic ? .mic : .watch)
+        waitingFusions[prefix, default: []].insert(id)
+        await liveConfig.fusion.submit(id: id, request: request, priority: source == .mic ? .mic : .watch) {
+            [weak self] outcome in
+            await self?.handleFusion(id: id, outcome: outcome, prefix: prefix)
+        }
     }
 
     /// 合成の結果を、同じidのsegへのL2の改訂として書き、文が変わったら同じidの発話を送り直す。
     /// 収録を閉じた後に届いた結果は、閉じた収録の`timed.jsonl`へ足す（書き込み先が次の収録に変わっているため、
     /// 収録中の書き込みの入口は使わない）。待ちを締め切った後に届いた結果は、logだけにして捨てる（L3が合成し直す）
     private func handleFusion(id: UUID, outcome: FusionOutcome, prefix: String) async {
+        await applyFusion(id: id, outcome: outcome, prefix: prefix)
+        // 書き終えてから待ちを外す。先に外すと、閉じた収録の受け皿を書く前に締め切ってしまう
+        settleFusion(id: id, prefix: prefix)
+    }
+
+    private func applyFusion(id: UUID, outcome: FusionOutcome, prefix: String) async {
         if prefix == currentPrefix {
             guard let revision = fusion.revision(id: id, outcome: outcome) else { return }
             do {
@@ -587,11 +583,8 @@ actor ServeSession {
         }
         live = []
         // 閉じた後の状態へ先に移す。`endCurrent`の待ちの間に届く結果が、書けない収録中の入口へ入らないようにする
-        if let run = fusionRun {
-            fusionRun = nil
-            closing.open(prefix: prefix, fusion: fusion, reconciler: reconciler)
-            closingTasks[prefix] = Task { [weak self] in await self?.drainFusion(run) }
-        }
+        closing.open(prefix: prefix, fusion: fusion, reconciler: reconciler)
+        closingTasks[prefix] = Task { [weak self] in await self?.drainFusion(prefix: prefix) }
         currentPrefix = nil
         recording = false
         do {
@@ -607,17 +600,31 @@ actor ServeSession {
     }
 
     /// ライブの文字起こしが出し切った合成の入力の結果を、上限まで待つ。上限を過ぎたら締め切る
-    /// （残りはL1のまま。収録後の確定（L3）が合成し直す）
-    private func drainFusion(_ run: FusionRun) async {
-        let drained = await waitUpTo(liveConfig.drainTimeout) {
-            await run.worker.finish()
-            await run.consumer.value
-        }
-        closing.seal(prefix: run.prefix)
-        closingTasks[run.prefix] = nil
+    /// （残りはL1のまま。収録後の確定（L3）が合成し直す）。待ち行列は収録をまたいで1つなので閉じず、取り下げるだけにする
+    private func drainFusion(prefix: String) async {
+        let drained = await waitUpTo(liveConfig.drainTimeout) { await self.awaitFusions(prefix: prefix) }
         if !drained {
-            await control.send(.log("\(run.prefix): ライブの合成が間に合わなかったため、残りはL1のまま閉じます"))
+            await liveConfig.fusion.forget(waitingFusions.removeValue(forKey: prefix) ?? [])
+            fusionDrainWaiters.removeValue(forKey: prefix)?.resume()
         }
+        closing.seal(prefix: prefix)
+        closingTasks[prefix] = nil
+        if !drained {
+            await control.send(.log("\(prefix): ライブの合成が間に合わなかったため、残りはL1のまま閉じます"))
+        }
+    }
+
+    private func awaitFusions(prefix: String) async {
+        guard !(waitingFusions[prefix]?.isEmpty ?? true) else { return }
+        await withCheckedContinuation { fusionDrainWaiters[prefix] = $0 }
+    }
+
+    /// 結果が届いた要求を待ちから外し、その収録の待ちが空になったら`drainFusion`を進める
+    private func settleFusion(id: UUID, prefix: String) {
+        waitingFusions[prefix]?.remove(id)
+        guard waitingFusions[prefix]?.isEmpty ?? false else { return }
+        waitingFusions[prefix] = nil
+        fusionDrainWaiters.removeValue(forKey: prefix)?.resume()
     }
 
     // MARK: - rotate

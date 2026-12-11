@@ -185,7 +185,7 @@ private struct Harness {
                     try await Task.sleep(for: .milliseconds(5))
                 },
                 emit: { log.add($0) },
-                fusionModel: fusionModel))
+                fusion: FusionService(model: fusionModel)))
     }
 }
 

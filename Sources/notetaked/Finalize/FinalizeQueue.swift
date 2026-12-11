@@ -46,14 +46,13 @@ actor FinalizeQueue {
         var now: @Sendable () -> Date
         var sleep: @Sendable (TimeInterval) async throws -> Void
         var emit: @Sendable (Event) async -> Void
-        /// 二段目の合成のmodel。nilなら（Apple Intelligenceが無効）modelを呼ばず、全行を`.kept(.unavailable)`にする
-        var fusionModel: @Sendable () -> FusionModel? = { nil }
+        /// 端末で1つの合成の入口。serveが1つ作り、ライブの合成と二段目がmodelとgateを共有する。
+        /// modelが無ければ（Apple Intelligenceが無効）modelを呼ばず、全行を`.kept(.unavailable)`にする
+        var fusion = FusionService(model: { nil })
         /// 合成へ渡す用語集。収録のownerの名前は、ここへ足して渡す
         var glossary: @Sendable () -> Glossary = { Glossary() }
         /// 合成1件の待ち
         var fusionTimeout: Duration = .seconds(10)
-        /// ライブの合成と二段目がmodelを同時に呼ばないための直列のgate。serveが1つ作って両方へ渡す
-        var fusionGate: FusionGate?
     }
 
     private let dependencies: Dependencies
@@ -75,8 +74,8 @@ actor FinalizeQueue {
     }
 
     /// 二段目のmodelが使えるか。起動時の回復が、`.kept(.unavailable)`の行を合成し直すかの判断に使う
-    func fusionAvailable() -> Bool {
-        dependencies.fusionModel() != nil
+    func fusionAvailable() async -> Bool {
+        await dependencies.fusion.modelAvailable()
     }
 
     func state(of prefix: String) -> FinalizeStateEvent? {
@@ -244,8 +243,8 @@ actor FinalizeQueue {
             let candidatesURL = SessionFiles.candidatesURL(prefix: prefix, directory: directory)
             let lines = try CandidatesFile.read(from: candidatesURL)
             // modelが無い間は、`.kept(.unavailable)`の行を数えない（あるなら合成し直す）
-            let model = dependencies.fusionModel()
-            let remaining = StageTwoPlan.remaining(records: records, lines: lines, retryUnavailable: model != nil)
+            let remaining = StageTwoPlan.remaining(
+                records: records, lines: lines, retryUnavailable: await dependencies.fusion.modelAvailable())
             guard !remaining.isEmpty else { return }
             let texts = StageTwoPlan.finalTexts(records: records)
             let run = FinalizedRuns.latestRun(in: records, device: info.device)
@@ -254,10 +253,9 @@ actor FinalizeQueue {
             lastFusionPercent[prefix] = 0
             let glossary = dependencies.glossary().withSpeaker(info.owner)
             let outcomes = try await StageTwoFusion.run(
-                candidatesURL: candidatesURL, model: model, glossary: glossary,
+                candidatesURL: candidatesURL, fusion: dependencies.fusion, glossary: glossary,
                 only: Set(lines.map(\.utterance).filter { texts[$0] != nil }),
-                startTimes: StageTwoPlan.finalStarts(records: records), timeout: dependencies.fusionTimeout,
-                gate: dependencies.fusionGate
+                startTimes: StageTwoPlan.finalStarts(records: records), timeout: dependencies.fusionTimeout
             ) { [weak self] fraction in
                 Task { await self?.noteFusionProgress(fraction, prefix: prefix) }
             }

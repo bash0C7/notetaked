@@ -112,7 +112,7 @@ final class MobileModel {
 
     init() {
         let probe = openProbe
-        finalizer = MobileFinalizer(gate: livePipeline.gate, isRecordingOpen: { await probe.isOpen($0) })
+        finalizer = MobileFinalizer(fusion: livePipeline.fusion, isRecordingOpen: { await probe.isOpen($0) })
         let box = WeakBox(self)
         probe.bind { prefix in await Self.isRecordingOpen(prefix: prefix, in: box) }
         DiagnosticsStore.migrateFromDocuments()

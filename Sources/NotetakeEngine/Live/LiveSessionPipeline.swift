@@ -22,7 +22,7 @@ public enum LiveSessionPipelineError: Error, Equatable {
 /// 端末の中で完結する1回の収録（1つのsource）のライブ処理。iPhoneのmic収録とWatch収録は別のインスタンスを同時に動かせる。
 /// 渡された16kHz monoの音声を生音声（`.pcm` / `.meta.jsonl`）へ書き、同じ音声を`DualLiveTranscriber`へ流し、
 /// Sの確定（L1）を`timed.jsonl` / `live.txt`へ書き、合成（L2）の結果を同じ発話への改訂として書く。
-/// 合成の待ち行列は`SharedFusion`を他の収録と共有する。
+/// 合成の待ち行列は`FusionService`を他の収録と共有する。
 /// Macの`ServeSession`と違い、音声は生音声ファイルを読み直さずに直接受け取る。
 ///
 /// Macの`ServeSession` / `LiveTranscription`と同じ処理を、収録ごとのインスタンスとして持ち直している（統合は見送り）。
@@ -91,7 +91,7 @@ public actor LiveSessionPipeline {
 
     private let configuration: Configuration
     private let transcriber: DualLiveTranscriber
-    private let fusionQueue: SharedFusion
+    private let fusionQueue: FusionService
     private let archive = SessionArchive()
     private let converter: AudioConverter
     private let continuation: AsyncStream<LiveSessionEvent>.Continuation
@@ -122,7 +122,7 @@ public actor LiveSessionPipeline {
         writeFault = fault
     }
 
-    public init(configuration: Configuration, transcriber: DualLiveTranscriber, fusion: SharedFusion) throws {
+    public init(configuration: Configuration, transcriber: DualLiveTranscriber, fusion: FusionService) throws {
         let inputFormat = transcriber.inputFormat
         guard inputFormat.sampleRate == Double(CapturePCM.sampleRate) else {
             throw LiveSessionPipelineError.unsupportedSampleRate(inputFormat.sampleRate)

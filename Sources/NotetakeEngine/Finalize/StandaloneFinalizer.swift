@@ -16,12 +16,11 @@ public actor StandaloneFinalizer {
         public var captureRoot: URL
         public var outputDirectory: URL
         public var engines: EnginesFactory
-        /// 二段目の合成のmodel。nilなら（Apple Intelligenceが無効）modelを呼ばず、全行を`.kept(.unavailable)`にする
-        public var fusionModel: @Sendable () -> FusionModel?
+        /// 端末で1つの合成の入口。二段目のmodelと、ライブの合成との譲り合いを持つ。
+        /// modelが無ければ（Apple Intelligenceが無効）modelを呼ばず、全行を`.kept(.unavailable)`にする
+        public var fusion: FusionService
         /// 合成へ渡す用語集。`owner`は収録のownerの名前
         public var glossary: @Sendable (_ owner: String) -> Glossary
-        /// ライブの合成と二段目がmodelを同時に呼ばないための直列のgate（端末で1つ）
-        public var gate: FusionGate?
         public var fusionTimeout: Duration
         public var now: @Sendable () -> Date
         /// 収録がまだ開いているか。開いている収録の`timed.jsonl`へは、ライブの書き手が書き続けるので、確定は書かない。
@@ -30,17 +29,16 @@ public actor StandaloneFinalizer {
 
         public init(
             captureRoot: URL, outputDirectory: URL, engines: @escaping EnginesFactory,
-            fusionModel: @escaping @Sendable () -> FusionModel?,
-            glossary: @escaping @Sendable (_ owner: String) -> Glossary, gate: FusionGate? = nil,
+            fusion: FusionService,
+            glossary: @escaping @Sendable (_ owner: String) -> Glossary,
             fusionTimeout: Duration = .seconds(10), now: @escaping @Sendable () -> Date = { Date() },
             isRecordingOpen: @escaping @Sendable (_ prefix: String) async -> Bool = { _ in false }
         ) {
             self.captureRoot = captureRoot
             self.outputDirectory = outputDirectory
             self.engines = engines
-            self.fusionModel = fusionModel
+            self.fusion = fusion
             self.glossary = glossary
-            self.gate = gate
             self.fusionTimeout = fusionTimeout
             self.now = now
             self.isRecordingOpen = isRecordingOpen
@@ -209,16 +207,15 @@ public actor StandaloneFinalizer {
         let candidatesURL = SessionFiles.candidatesURL(prefix: prefix, directory: output)
         let lines = try CandidatesFile.read(from: candidatesURL)
         // modelが無い間は、`.kept(.unavailable)`の行を数えない（あるなら合成し直す）
-        let model = configuration.fusionModel()
-        let remaining = StageTwoPlan.remaining(records: records, lines: lines, retryUnavailable: model != nil)
+        let remaining = StageTwoPlan.remaining(
+            records: records, lines: lines, retryUnavailable: await configuration.fusion.modelAvailable())
         guard !remaining.isEmpty else { return 0 }
         let texts = StageTwoPlan.finalTexts(records: records)
         progress(FinalizeUpdate(stage: .fusion, fraction: 0, detail: "合成 0%"))
         let outcomes = try await StageTwoFusion.run(
-            candidatesURL: candidatesURL, model: model, glossary: configuration.glossary(info.owner),
+            candidatesURL: candidatesURL, fusion: configuration.fusion, glossary: configuration.glossary(info.owner),
             only: Set(lines.map(\.utterance).filter { texts[$0] != nil }),
-            startTimes: StageTwoPlan.finalStarts(records: records), timeout: configuration.fusionTimeout,
-            gate: configuration.gate
+            startTimes: StageTwoPlan.finalStarts(records: records), timeout: configuration.fusionTimeout
         ) { fraction in
             progress(
                 FinalizeUpdate(stage: .fusion, fraction: fraction, detail: "合成 \(Int((fraction * 100).rounded(.down)))%"))
@@ -236,10 +233,10 @@ public actor StandaloneFinalizer {
     /// 起動時の回復。確定していない生音声（一段目）、取り込みの済んでいない結果、二段目の途中の`candidates.jsonl`を、
     /// Macと同じ`FinalizeRecovery`で判断する
     /// - Parameter recordingPrefix: 収録中のprefix。収録中の生音声は確定しない
-    public func recovery(recordingPrefix: String?) -> Recovery {
+    public func recovery(recordingPrefix: String?) async -> Recovery {
         let scan = FinalizeRecovery.scan(captureRoot: configuration.captureRoot, outputDirectory: configuration.outputDirectory)
         let actions = FinalizeRecovery.actions(
-            facts: scan.facts, recordingPrefix: recordingPrefix, modelAvailable: configuration.fusionModel() != nil)
+            facts: scan.facts, recordingPrefix: recordingPrefix, modelAvailable: await configuration.fusion.modelAvailable())
         var gaveUp = FinalizeRecovery.gaveUp(facts: scan.facts, recordingPrefix: recordingPrefix)
         var refinalizations: [Refinalization] = []
         for fact in scan.facts.sorted(by: { $0.prefix < $1.prefix }) where fact.prefix != recordingPrefix {

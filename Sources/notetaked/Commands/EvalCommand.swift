@@ -471,7 +471,7 @@ enum EvalAudio {
         }
         try CandidatesFile.write(lines, to: candidatesURL)
         let outcomes = try await StageTwoFusion.run(
-            candidatesURL: candidatesURL, model: model, glossary: glossary, progress: { _ in })
+            candidatesURL: candidatesURL, fusion: FusionService(model: { model }), glossary: glossary, progress: { _ in })
         for line in lines {
             if let outcome = outcomes[line.utterance] {
                 FileHandle.standardError.write(

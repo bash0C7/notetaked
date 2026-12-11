@@ -55,7 +55,7 @@ final class MobileStyleSessionSpeechTests: XCTestCase {
                 prefix: prefix, outputDirectory: root.appendingPathComponent("Documents"),
                 captureDirectory: root.appendingPathComponent("capture/\(prefix)"), deviceID: "d", deviceName: "n",
                 owner: "私", input: InputDevice(name: "iPhone", uid: "u", spatial: false)),
-            transcriber: transcriber, fusion: SharedFusion(model: { FakeFusionModel.echo() }))
+            transcriber: transcriber, fusion: FusionService(model: { FakeFusionModel.echo() }))
         try await pipeline.begin()
 
         let startMS: Int64 = 1_800_000_000_000
