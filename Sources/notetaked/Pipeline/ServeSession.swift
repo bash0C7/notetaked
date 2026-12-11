@@ -75,6 +75,9 @@ actor ServeSession {
     private var seq = 0
     private var live: [LiveStream] = []
     private var fusionRun: FusionRun?
+    /// 閉じた収録の、届いていない合成の結果の受け皿と、その片付けのTask（収録ごと）
+    private var closing = ClosingFusions()
+    private var closingTasks: [String: Task<Void, Never>] = [:]
     private var fusion = LiveFusion()
     private var liveGlossary = Glossary()
     private var recording = false
@@ -380,18 +383,36 @@ actor ServeSession {
     }
 
     /// 合成の結果を、同じidのsegへのL2の改訂として書き、文が変わったら同じidの発話を送り直す。
-    /// 収録を閉じた後に届いた結果は捨てる（書き込み先が次の収録に変わっている）
+    /// 収録を閉じた後に届いた結果は、閉じた収録の`timed.jsonl`へ足す（書き込み先が次の収録に変わっているため、
+    /// 収録中の書き込みの入口は使わない）。待ちを締め切った後に届いた結果は、logだけにして捨てる（L3が合成し直す）
     private func handleFusion(id: UUID, outcome: FusionOutcome, prefix: String) async {
-        guard prefix == currentPrefix, let revision = fusion.revision(id: id, outcome: outcome) else { return }
-        do {
-            try await archive.appendLive(.revision(revision))
-        } catch {
-            await fail(.appendLive, "failed to append revision: \(error)")
+        if prefix == currentPrefix {
+            guard let revision = fusion.revision(id: id, outcome: outcome) else { return }
+            do {
+                try await archive.appendLive(.revision(revision))
+            } catch {
+                await fail(.appendLive, "failed to append revision: \(error)")
+                return
+            }
+            await recovered(.appendLive)
+            guard prefix == currentPrefix else { return }
+            if let utterance = fusion.applied(revision, to: &reconciler) {
+                await control.send(.utterance(utterance))
+            }
             return
         }
-        await recovered(.appendLive)
-        guard prefix == currentPrefix else { return }
-        if let utterance = fusion.applied(revision, to: &reconciler) {
+        guard closing.isOpen(prefix: prefix) else {
+            await control.send(.log("\(prefix): 収録を閉じた後に届いた合成の結果を捨てます（L1のまま）"))
+            return
+        }
+        guard let revision = closing.revision(prefix: prefix, id: id, outcome: outcome) else { return }
+        do {
+            try await archive.applyRevisions([revision], prefix: prefix, in: outputDirectory)
+        } catch {
+            await control.send(.log("\(prefix): 閉じた収録へ合成の結果を書けません: \(error)"))
+            return
+        }
+        if let utterance = closing.applied(prefix: prefix, revision) {
             await control.send(.utterance(utterance))
         }
     }
@@ -553,7 +574,8 @@ actor ServeSession {
     }
 
     /// ライブの文字起こしを打ち切り、`session_end`を足して、ここまでの発話で`final.md`を書いて収録を閉じる。
-    /// capture-daemonへの指示は呼び出し側が行う
+    /// 合成の残りは待たない（止める・区切るの応答を遅らせないため）。残りは裏で待ち（`drainFusion`）、
+    /// 届いた分を閉じた収録へ足す。capture-daemonへの指示は呼び出し側が行う
     @discardableResult
     private func finishRecording() async -> String? {
         guard let prefix = currentPrefix else { return nil }
@@ -562,14 +584,19 @@ actor ServeSession {
             await stream.consumer.value
         }
         live = []
-        await drainFusion()
+        // 閉じた後の状態へ先に移す。`endCurrent`の待ちの間に届く結果が、書けない収録中の入口へ入らないようにする
+        if let run = fusionRun {
+            fusionRun = nil
+            closing.open(prefix: prefix, fusion: fusion, reconciler: reconciler)
+            closingTasks[prefix] = Task { [weak self] in await self?.drainFusion(run) }
+        }
+        currentPrefix = nil
+        recording = false
         do {
             try await archive.endCurrent(endedMS: Self.ms(Date()))
         } catch {
             await finalizer.reportFailure(prefix, "failed to write final: \(error)")
         }
-        currentPrefix = nil
-        recording = false
         // 終えた収録のprocessの失敗は、収録とともに意味を失う。残すと、直す手段の無い表示が続く
         for operation in ServeOperation.clearedWhenRecordingStops(sources: sourceOption.sources.map(\.source)) {
             await recovered(operation)
@@ -577,15 +604,15 @@ actor ServeSession {
         return prefix
     }
 
-    /// ライブの文字起こしが出し切った合成の入力を処理し、結果を改訂として書き終えるまで待つ。
-    /// 上限を過ぎたら待たずに閉じる（残りはL1のまま。収録後の確定（L3）が合成し直す）
-    private func drainFusion() async {
-        guard let run = fusionRun else { return }
-        fusionRun = nil
+    /// ライブの文字起こしが出し切った合成の入力の結果を、上限まで待つ。上限を過ぎたら締め切る
+    /// （残りはL1のまま。収録後の確定（L3）が合成し直す）
+    private func drainFusion(_ run: FusionRun) async {
         let drained = await waitUpTo(liveConfig.drainTimeout) {
             await run.worker.finish()
             await run.consumer.value
         }
+        closing.seal(prefix: run.prefix)
+        closingTasks[run.prefix] = nil
         if !drained {
             await control.send(.log("\(run.prefix): ライブの合成が間に合わなかったため、残りはL1のまま閉じます"))
         }
@@ -618,6 +645,10 @@ actor ServeSession {
         captureWatchTask?.cancel()
         if recording {
             await stop()
+        }
+        // 閉じた収録の合成の待ちは上限があるので、終わるまで待ってから止める
+        for task in Array(closingTasks.values) {
+            await task.value
         }
         await finalizer.shutdown()
     }

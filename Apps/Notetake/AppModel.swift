@@ -249,8 +249,8 @@ final class AppModel {
         }
     }
 
-    /// 1行1語の入力を保存する。変わっていれば、serveの再起動を予約する（serveは起動時に用語集を読む）。
-    /// 読めない既存のファイルは上書きせず、理由を出す
+    /// 1行1語の入力を保存する。serveは用語集を収録の始めと二段目の始めに引き直すので、再起動はせず、次の収録から反映する
+    /// （再起動すると、serveが持つ収録後の確定を中断してしまう）。読めない既存のファイルは上書きしない
     func saveGlossary(lines text: String) {
         let terms = GlossaryFile.terms(fromLines: text)
         do {
@@ -259,12 +259,7 @@ final class AppModel {
             glossaryError = nil
         } catch {
             glossaryError = "用語集を保存できません: \(error.localizedDescription)"
-            return
         }
-        // 起動引数は変わらないので、起動済みの引数の記録を捨てて、引数が変わった時と同じ経路に乗せる
-        // （録音中なら`restartPending`にして、収録が終わってから再起動する）
-        launchedArguments = nil
-        ensureDaemon()
     }
 
     // MARK: - Daemon lifecycle
@@ -887,7 +882,10 @@ final class AppModel {
                 ensureDaemon()
             }
         case .utterance(let utterance):
-            volatile[utterance.source] = nil
+            // 同じidの再送（L2で文が変わった）は、次の発話のL0（暫定）を出している最中に届くので、L0を消さない
+            if !utterances.contains(where: { $0.id == utterance.id }) {
+                volatile[utterance.source] = nil
+            }
             LiveUtterances.upsert(utterance, into: &utterances)
         case .volatile(let source, let text):
             volatile[source] = text

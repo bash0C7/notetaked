@@ -5,7 +5,7 @@ import NotetakeCore
 /// 自分の名前と自動で区切る間隔は、キー入力ごとではなく確定（Enter/フォーカス喪失/ウィンドウを閉じる）時に
 /// のみ`appModel`へ反映する。`--owner`はdaemonの起動引数に含まれるため、確定していない値で毎回daemonを
 /// 再起動しないようにするため。間隔は`RotationSchedule.normalizedIntervalHours`で正規化してから反映する。
-/// 用語集は1行1語で、保存ボタンかウィンドウを閉じる時に保存し、保存したらserveの再起動を予約する。
+/// 用語集は1行1語で、保存ボタンかウィンドウを閉じる時に保存する。serveは収録ごとに読み直すので、再起動はしない。
 struct SettingsView: View {
     @Bindable var appModel: AppModel
     @State private var ownerNameDraft: String = ""
@@ -48,7 +48,7 @@ struct SettingsView: View {
                     .frame(minHeight: 96)
                     .border(Color.secondary.opacity(0.4))
                 HStack {
-                    Text("文字起こしの合成で、表記をこの語に寄せます。保存するとserveを再起動します（収録中は終わってから）。")
+                    Text("文字起こしの合成で、表記をこの語に寄せます。次の収録から反映します。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()

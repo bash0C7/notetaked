@@ -91,3 +91,41 @@ private func shown(_ text: String, id: UUID) -> (reconciler: Reconciler, fusion:
     }
     #expect(!finished)
 }
+
+@Test func resultsArrivingAfterTheRecordingClosedAreAppliedToTheClosedRecordingsDisplay() throws {
+    let id = UUID()
+    let (reconciler, fusion) = shown("きょうは晴れ", id: id)
+    var closing = ClosingFusions()
+    closing.open(prefix: "old", fusion: fusion, reconciler: reconciler)
+
+    #expect(closing.isOpen(prefix: "old"))
+    let revision = try #require(closing.revision(prefix: "old", id: id, outcome: .fused(text: "今日は晴れ", basis: .mixed)))
+    #expect(revision.segment == id)
+    #expect(revision.layer == .L2)
+    let applied = closing.applied(prefix: "old", revision)
+    let resent = try #require(applied)
+    #expect(resent.id == id)
+    #expect(resent.text == "今日は晴れ")
+    #expect(resent.l1Text == "きょうは晴れ")
+}
+
+@Test func closedRecordingsKeepTheirOwnLedgerSeparateFromOtherRecordings() {
+    let id = UUID()
+    let (reconciler, fusion) = shown("今日は晴れ", id: id)
+    var closing = ClosingFusions()
+    closing.open(prefix: "old", fusion: fusion, reconciler: reconciler)
+
+    #expect(closing.revision(prefix: "new", id: id, outcome: .kept(reason: .dropped)) == nil)
+    #expect(closing.revision(prefix: "old", id: UUID(), outcome: .kept(reason: .dropped)) == nil)
+}
+
+@Test func sealedRecordingsAcceptNoMoreResults() {
+    let id = UUID()
+    let (reconciler, fusion) = shown("今日は晴れ", id: id)
+    var closing = ClosingFusions()
+    closing.open(prefix: "old", fusion: fusion, reconciler: reconciler)
+    closing.seal(prefix: "old")
+
+    #expect(!closing.isOpen(prefix: "old"))
+    #expect(closing.revision(prefix: "old", id: id, outcome: .fused(text: "今日は晴れだ", basis: .speech)) == nil)
+}
