@@ -1,5 +1,6 @@
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 
 enum FinalizeQueueError: Error, CustomStringConvertible {
     case rawAudioMissing(String)
@@ -26,6 +27,8 @@ actor FinalizeQueue {
         var manual = false
         /// `finalize.json`が既にあるため、子processを走らせず取り込みだけを行う
         var importOnly = false
+        /// 二段目（発話ごとの合成）。一段目の確定が済んだ収録について、`candidates.jsonl`の続きから合成する
+        var fusion = false
     }
 
     struct Dependencies: Sendable {
@@ -43,6 +46,12 @@ actor FinalizeQueue {
         var now: @Sendable () -> Date
         var sleep: @Sendable (TimeInterval) async throws -> Void
         var emit: @Sendable (Event) async -> Void
+        /// 二段目の合成のmodel。nilなら（Apple Intelligenceが無効）modelを呼ばず、全行を`.kept(.unavailable)`にする
+        var fusionModel: @Sendable () -> FusionModel? = { nil }
+        /// 合成へ渡す用語集。収録のownerの名前は、ここへ足して渡す
+        var glossary: @Sendable () -> Glossary = { Glossary() }
+        /// 合成1件の待ち
+        var fusionTimeout: Duration = .seconds(10)
     }
 
     private let dependencies: Dependencies
@@ -52,12 +61,18 @@ actor FinalizeQueue {
     private var retryTimers: [String: Task<Void, Never>] = [:]
     private var worker: Task<Void, Never>?
     private var lastProgressPercent: [String: Int] = [:]
+    private var lastFusionPercent: [String: Int] = [:]
     private var shuttingDown = false
     /// keyを付けて伝えたエラーと、回復の時に送る`resolved`の判断。keyの対応はCoreの`ServeOperation`が持つ
     private var errors = ServeErrorReporter()
 
     init(dependencies: Dependencies) {
         self.dependencies = dependencies
+    }
+
+    /// 二段目のmodelが使えるか。起動時の回復が、`.kept(.unavailable)`の行を合成し直すかの判断に使う
+    func fusionAvailable() -> Bool {
+        dependencies.fusionModel() != nil
     }
 
     func state(of prefix: String) -> FinalizeStateEvent? {
@@ -79,7 +94,10 @@ actor FinalizeQueue {
             return
         }
         pending.append(job)
-        await setState(FinalizeStateEvent(prefix: job.prefix, phase: .waiting))
+        // 二段目の順番待ちの間も、一段目の確定は済んでいるので`確定待ち`にしない
+        if !job.fusion {
+            await setState(FinalizeStateEvent(prefix: job.prefix, phase: .waiting))
+        }
         startWorker()
     }
 
@@ -120,7 +138,12 @@ actor FinalizeQueue {
             if let index = pending.firstIndex(where: { isReady($0) }) {
                 let job = pending.remove(at: index)
                 running = job
-                await process(job)
+                if job.fusion {
+                    await processFusion(job)
+                } else if await process(job), !shuttingDown {
+                    // 一段目の確定の後に、二段目を別のjobとして積む（その間に他の収録の一段目を挟める）
+                    pending.append(Job(prefix: job.prefix, speakers: nil, fusion: true))
+                }
                 running = nil
             } else {
                 try? await dependencies.sleep(1)
@@ -130,12 +153,13 @@ actor FinalizeQueue {
     }
 
     private func isReady(_ job: Job) -> Bool {
-        job.importOnly
+        job.importOnly || job.fusion
             || FinalizeGate.canStart(
                 prefix: job.prefix, actual: dependencies.readActual(), nowMS: Self.ms(dependencies.now()))
     }
 
-    private func process(_ job: Job) async {
+    /// 一段目の確定。取り込みまで成功したらtrue
+    private func process(_ job: Job) async -> Bool {
         await setState(FinalizeStateEvent(prefix: job.prefix, phase: .running))
         do {
             let info = try readInfo(prefix: job.prefix)
@@ -182,9 +206,65 @@ actor FinalizeQueue {
             await dependencies.emit(.finalized(outcome.event))
             await reportRecovery(job.prefix)
             await setState(FinalizeStateEvent(prefix: job.prefix, phase: .finalized, run: run))
+            return true
         } catch {
             await fail(job, error: error)
+            return false
         }
+    }
+
+    // MARK: - 二段目（発話ごとの合成）
+
+    /// `candidates.jsonl`の、合成の結果が無い行を合成し、L3の改訂を`timed.jsonl`へ足して`final.md`を書き直す。
+    /// 済んだ行は読み直すだけなので、途中で落ちた後は続きから進む。仕事が残っていなければ何も伝えず終わる
+    private func processFusion(_ job: Job) async {
+        let prefix = job.prefix
+        do {
+            let info = try readInfo(prefix: prefix)
+            let directory = URL(fileURLWithPath: info.outputDirectory)
+            let records = try await dependencies.archive.readRecords(prefix: prefix, in: directory)
+            let candidatesURL = SessionFiles.candidatesURL(prefix: prefix, directory: directory)
+            let lines = try CandidatesFile.read(from: candidatesURL)
+            // modelが無い間は、`.kept(.unavailable)`の行を数えない（あるなら合成し直す）
+            let model = dependencies.fusionModel()
+            let remaining = StageTwoPlan.remaining(records: records, lines: lines, retryUnavailable: model != nil)
+            guard !remaining.isEmpty else { return }
+            let texts = StageTwoPlan.finalTexts(records: records)
+            let run = FinalizedRuns.latestRun(in: records, device: info.device)
+
+            await setState(FinalizeStateEvent(prefix: prefix, phase: .running, run: run, detail: "合成 0%"))
+            lastFusionPercent[prefix] = 0
+            var glossary = dependencies.glossary()
+            glossary.speakerNames.append(info.owner)
+            let outcomes = try await StageTwoFusion.run(
+                candidatesURL: candidatesURL, model: model, glossary: glossary,
+                only: Set(lines.map(\.utterance).filter { texts[$0] != nil }), timeout: dependencies.fusionTimeout
+            ) { [weak self] fraction in
+                Task { await self?.noteFusionProgress(fraction, prefix: prefix) }
+            }
+            let revisions = remaining.compactMap { line in
+                outcomes[line.utterance]?.revisionRecord(
+                    segment: line.utterance, l1Text: texts[line.utterance] ?? line.primary.text, layer: .L3)
+            }
+            try await dependencies.archive.applyRevisions(revisions, prefix: prefix, in: directory)
+            await dependencies.emit(.log("\(prefix): 合成が終わりました（\(revisions.count)件）"))
+            await reportRecovery(prefix)
+            await setState(FinalizeStateEvent(prefix: prefix, phase: .finalized, run: run))
+        } catch {
+            guard !shuttingDown else { return }
+            await reportFailure(prefix, "\(prefix): 合成に失敗しました（確定済みの文のまま残します。次の起動で続きから合成します）: \(error)")
+            await setState(
+                FinalizeStateEvent(prefix: prefix, phase: .finalized, run: await latestFinalizedRun(prefix: prefix)))
+        }
+    }
+
+    /// 合成の進捗は、前に伝えた割合から5ポイント進むごとに伝える
+    private func noteFusionProgress(_ fraction: Double, prefix: String) async {
+        let percent = Int((min(1, max(0, fraction)) * 100).rounded(.down))
+        guard states[prefix]?.phase == .running, percent >= (lastFusionPercent[prefix] ?? 0) + 5 else { return }
+        lastFusionPercent[prefix] = percent
+        await setState(
+            FinalizeStateEvent(prefix: prefix, phase: .running, run: states[prefix]?.run, detail: "合成 \(percent)%"))
     }
 
     private func report(_ outcome: SessionArchive.ImportOutcome, prefix: String) async {
@@ -286,6 +366,8 @@ actor FinalizeQueue {
                 await enqueue(Job(prefix: prefix, speakers: nil, manual: false, importOnly: true))
             case .render(let prefix):
                 await repair(prefix: prefix)
+            case .fuse(let prefix):
+                await enqueue(Job(prefix: prefix, speakers: nil, manual: false, fusion: true))
             }
         }
     }
@@ -341,6 +423,7 @@ actor FinalizeQueue {
         states[state.prefix] = state
         if state.phase != .running {
             lastProgressPercent[state.prefix] = nil
+            lastFusionPercent[state.prefix] = nil
         }
         await dependencies.emit(.finalizeState(state))
     }

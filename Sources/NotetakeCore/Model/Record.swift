@@ -117,17 +117,33 @@ public struct RevisionRecord: Codable, Sendable, Equatable {
     public var segment: UUID
     public var layer: Layer
     public var text: String
-    /// L2が土台にした候補。`speech` / `dictation` / `mixed`。L2以外・不採用ではnil
+    /// 合成が土台にした候補。`speech` / `dictation` / `mixed`。合成を不採用にした改訂ではnil
     public var basis: String?
-    /// L2を不採用にしてL1の文を残した理由。`unavailable` / `failed: <説明>` / `rejected` / `dropped` / `skipped`
+    /// 合成を不採用にしてL1の文を残した理由。`unavailable` / `failed` / `rejected` / `dropped` / `skipped`。
+    /// case名だけで、可変長の説明は`keptDetail`に分ける（読み手が`kept == "failed"`で判定できるように）
     public var kept: String?
+    /// `kept`の補足。`failed`のmodelの説明だけが持つ
+    public var keptDetail: String?
 
-    public init(segment: UUID, layer: Layer, text: String, basis: String? = nil, kept: String? = nil) {
+    enum CodingKeys: String, CodingKey {
+        case segment
+        case layer
+        case text
+        case basis
+        case kept
+        case keptDetail = "kept_detail"
+    }
+
+    public init(
+        segment: UUID, layer: Layer, text: String, basis: String? = nil, kept: String? = nil,
+        keptDetail: String? = nil
+    ) {
         self.segment = segment
         self.layer = layer
         self.text = text
         self.basis = basis
         self.kept = kept
+        self.keptDetail = keptDetail
     }
 }
 

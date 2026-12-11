@@ -1,0 +1,113 @@
+import NotetakeCore
+import XCTest
+
+@testable import NotetakeEngine
+
+/// 固定の結果を返す偽の認識。`failure`を与えると投げる
+private struct FakeRecognizer: BatchRecognizer {
+    var phrases: [TranscribedPhrase] = []
+    var failure: (any Error)?
+
+    func recognize(
+        source: MappedPCMSampleSource, progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> [TranscribedPhrase] {
+        progress(1)
+        if let failure { throw failure }
+        return phrases
+    }
+}
+
+private struct Boom: Error {}
+
+private final class Box<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value { lock.withLock { stored } }
+    func update(_ change: (inout Value) -> Void) { lock.withLock { change(&stored) } }
+}
+
+final class DualBatchTranscriberTests: XCTestCase {
+    private func phrase(_ text: String, _ start: Int64, _ end: Int64) -> TranscribedPhrase {
+        TranscribedPhrase(runs: [TranscriptRun(text: text, startMS: start, endMS: end)], confidence: 0.8)
+    }
+
+    private func source() throws -> MappedPCMSampleSource {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("dual-\(UUID().uuidString).pcm")
+        try CapturePCM.encode([0, 0, 0, 0]).write(to: url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return try MappedPCMSampleSource(url: url)
+    }
+
+    func testPairsEachSpeechPhraseWithTheOverlappingDictationPhrases() {
+        let items = DualBatchTranscriber.pair(
+            speech: [phrase("今日は晴れ", 0, 2_000), phrase("明日は雨", 5_000, 7_000)],
+            dictation: [phrase("きょうは晴れ。", 100, 2_100), phrase("遠い発話", 20_000, 21_000)])
+
+        XCTAssertEqual(items.map(\.phrase.runs.first?.text), ["今日は晴れ", "明日は雨"])
+        XCTAssertEqual(items[0].candidates.map(\.engine), [.speech, .dictation])
+        XCTAssertEqual(items[0].candidates.map(\.text), ["今日は晴れ", "きょうは晴れ。"])
+        XCTAssertEqual(items[1].candidates.map(\.engine), [.speech])
+    }
+
+    func testPairKeepsSpeechOrderAndDropsEmptyPhrases() {
+        let items = DualBatchTranscriber.pair(
+            speech: [phrase("一", 0, 1_000), TranscribedPhrase(runs: [], confidence: nil), phrase("  ", 1_000, 2_000), phrase("二", 3_000, 4_000)],
+            dictation: [])
+
+        XCTAssertEqual(items.map(\.candidates.first?.text), ["一", "二"])
+        XCTAssertTrue(items.allSatisfy { $0.candidates.count == 1 })
+    }
+
+    func testPairSharesOneDictationPhraseBetweenSpeechPhrasesItOverlaps() {
+        let items = DualBatchTranscriber.pair(
+            speech: [phrase("一", 0, 1_000), phrase("二", 1_000, 2_000)], dictation: [phrase("一二", 0, 2_000)])
+
+        XCTAssertEqual(items.map(\.candidates.count), [2, 2])
+    }
+
+    func testTranscribeRunsBothRecognizersAndPairsTheirResults() async throws {
+        let items = try await DualBatchTranscriber.transcribe(
+            source: try source(), speech: FakeRecognizer(phrases: [phrase("今日", 0, 1_000)]),
+            dictation: FakeRecognizer(phrases: [phrase("きょう", 0, 1_000)]), progress: { _ in })
+
+        XCTAssertEqual(items.first?.candidates.map(\.text), ["今日", "きょう"])
+    }
+
+    func testSingleModeUsesOnlySpeech() async throws {
+        let items = try await DualBatchTranscriber.transcribe(
+            source: try source(), speech: FakeRecognizer(phrases: [phrase("今日", 0, 1_000)]), dictation: nil,
+            progress: { _ in })
+
+        XCTAssertEqual(items.first?.candidates.map(\.engine), [.speech])
+    }
+
+    func testDictationFailureFallsBackToSpeechOnlyAndLogs() async throws {
+        let logs = Box<[String]>([])
+        let items = try await DualBatchTranscriber.transcribe(
+            source: try source(), speech: FakeRecognizer(phrases: [phrase("今日", 0, 1_000)]),
+            dictation: FakeRecognizer(failure: Boom()), log: { message in logs.update { $0.append(message) } },
+            progress: { _ in })
+
+        XCTAssertEqual(items.first?.candidates.map(\.engine), [.speech])
+        XCTAssertEqual(logs.value.count, 1)
+    }
+
+    func testSpeechFailureIsThrown() async throws {
+        let source = try source()
+        do {
+            _ = try await DualBatchTranscriber.transcribe(
+                source: source, speech: FakeRecognizer(failure: Boom()), dictation: FakeRecognizer(), progress: { _ in })
+            XCTFail("Sの失敗は投げる")
+        } catch is Boom {}
+    }
+
+    func testProgressIsTheMeanOfBothRecognizers() async throws {
+        let reported = Box<[Double]>([])
+        _ = try await DualBatchTranscriber.transcribe(
+            source: try source(), speech: FakeRecognizer(), dictation: FakeRecognizer(),
+            progress: { fraction in reported.update { $0.append(fraction) } })
+
+        XCTAssertEqual(reported.value.sorted(), [0.5, 1.0])
+    }
+}

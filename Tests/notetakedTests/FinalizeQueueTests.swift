@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import NotetakeCore
+import NotetakeEngine
 @testable import notetaked
 
 private let deviceID = "mac1"
@@ -113,10 +114,10 @@ private struct Harness {
     }
 
     /// 2人の話者がいる結果を、子processの代わりに書く
-    func writeResult(prefix: String, run: Int) throws {
+    func writeResult(prefix: String, run: Int, idPrefix: String = "00000000") throws {
         func utterance(_ index: Int, _ speaker: String, _ start: Int64, _ text: String) -> FinalizeUtterance {
             FinalizeUtterance(
-                id: UUID(uuidString: "00000000-0000-0000-0000-00000000000\(index)")!, speaker: speaker, start: start,
+                id: UUID(uuidString: "\(idPrefix)-0000-0000-0000-00000000000\(index)")!, speaker: speaker, start: start,
                 end: start + 1_000, text: text, confidence: nil, levelDBFS: -20, input: .test)
         }
         let result = FinalizeResult(
@@ -132,9 +133,22 @@ private struct Harness {
         try JSONFile.write(result, to: CaptureSessionPaths.finalizeResultURL(sessionDirectory: sessionDirectory(prefix)))
     }
 
+    /// 一段目の子processの代わりに、2系統の候補の行を書く。行は`writeResult`の2発話に対応する
+    func writeCandidates(prefix: String, idPrefix: String = "00000000", fused: [Int: CandidateFusion] = [:]) throws {
+        let lines = [(1, "一人目", Int64(1_000)), (2, "二人目", Int64(5_000))].map { index, text, start in
+            CandidatesLine(
+                utterance: UUID(uuidString: "\(idPrefix)-0000-0000-0000-00000000000\(index)")!,
+                primary: FusionCandidate(engine: .speech, text: text, startMS: start, endMS: start + 1_000),
+                secondaries: [FusionCandidate(engine: .dictation, text: text + "D", startMS: start, endMS: start + 1_000)],
+                fused: fused[index])
+        }
+        try CandidatesFile.write(lines, to: SessionFiles.candidatesURL(prefix: prefix, directory: output))
+    }
+
     func queue(
         runChild: (@Sendable (String, Int, Int?, @escaping @Sendable (String) -> Void) async throws -> Void)? = nil,
-        sleep: (@Sendable (TimeInterval) async throws -> Void)? = nil
+        sleep: (@Sendable (TimeInterval) async throws -> Void)? = nil,
+        fusionModel: @escaping @Sendable () -> FusionModel? = { nil }
     ) -> FinalizeQueue {
         let harness = self
         let log = log
@@ -163,7 +177,32 @@ private struct Harness {
                     log.addDelay(delay)
                     try await Task.sleep(for: .milliseconds(5))
                 },
-                emit: { log.add($0) }))
+                emit: { log.add($0) },
+                fusionModel: fusionModel))
+    }
+}
+
+/// 呼ばれた要求を記録する偽のmodel。`gate`が閉じている間は返事を止める
+private final class ScriptedModel: FusionModel, @unchecked Sendable {
+    private let lock = NSLock()
+    private var texts: [String] = []
+    private var open: Bool
+    private let reply: @Sendable (FusionRequest) -> FusionReply
+
+    init(open: Bool = true, reply: @escaping @Sendable (FusionRequest) -> FusionReply = {
+        FusionReply(text: $0.primary.text + "。", basis: .mixed)
+    }) {
+        self.open = open
+        self.reply = reply
+    }
+
+    var calledTexts: [String] { lock.withLock { texts } }
+    func openGate() { lock.withLock { open = true } }
+
+    func fuse(_ request: FusionRequest) async throws -> FusionReply {
+        lock.withLock { texts.append(request.primary.text) }
+        while !lock.withLock({ open }) { try await Task.sleep(for: .milliseconds(5)) }
+        return reply(request)
     }
 }
 
@@ -470,4 +509,193 @@ private final class Counter: @unchecked Sendable {
 
     #expect(try FinalizeAttempts.read(sessionDirectory: harness.sessionDirectory("p1")) == 0)
     #expect(!harness.log.states(of: "p1").contains(.failed))
+}
+
+// MARK: - 二段目（発話ごとの合成）
+
+private func stageOneChild(_ harness: Harness) -> @Sendable (String, Int, Int?, @escaping @Sendable (String) -> Void) async throws -> Void {
+    { prefix, run, _, _ in
+        try harness.writeResult(prefix: prefix, run: run)
+        try harness.writeCandidates(prefix: prefix)
+    }
+}
+
+@Test func stageOneWritesTheUnfusedFinalAndStageTwoRewritesItWithTheFusedSentences() async throws {
+    let harness = Harness()
+    defer { harness.cleanUp() }
+    try await harness.seedSession("p1")
+    let model = ScriptedModel(open: false)
+    let queue = harness.queue(runChild: stageOneChild(harness), fusionModel: { model })
+
+    await queue.enqueue(.init(prefix: "p1", speakers: nil))
+    await waitUntil { !model.calledTexts.isEmpty }
+
+    let finalURL = SessionFiles.finalURL(prefix: "p1", directory: harness.output)
+    let stageOne = try text(finalURL)
+    #expect(stageOne.contains("一人目") && stageOne.contains("二人目"))
+    #expect(!stageOne.contains("一人目。"))
+    let unfused = try CandidatesFile.read(from: SessionFiles.candidatesURL(prefix: "p1", directory: harness.output))
+    #expect(unfused.count == 2)
+    #expect(unfused.allSatisfy { $0.fused == nil })
+
+    model.openGate()
+    await waitUntil { (try? text(finalURL).contains("一人目。")) == true }
+
+    let fused = try text(finalURL)
+    #expect(fused.contains("**話者1**") && fused.contains("一人目。") && fused.contains("二人目。"))
+    let records = try await harness.archive.readRecords(prefix: "p1", in: harness.output)
+    let revisions = records.compactMap { record -> RevisionRecord? in
+        if case .revision(let revision) = record { return revision }
+        return nil
+    }
+    #expect(revisions.map(\.layer) == [.L3, .L3])
+    #expect(revisions.map(\.basis) == ["mixed", "mixed"])
+    #expect(Reconciler.fold(records).map(\.layer) == [.L3, .L3])
+    #expect(try CandidatesFile.read(from: SessionFiles.candidatesURL(prefix: "p1", directory: harness.output)).allSatisfy { $0.fused != nil })
+    await waitUntil { harness.log.logs().contains { $0.contains("合成が終わりました") } }
+    #expect(await queue.state(of: "p1")?.phase == .finalized)
+    #expect(harness.log.details(of: "p1").contains("合成 0%"))
+}
+
+@Test func stageTwoWithoutAModelKeepsTheFinalSentencesAndRecordsWhyInTheRevisions() async throws {
+    let harness = Harness()
+    defer { harness.cleanUp() }
+    try await harness.seedSession("p1")
+    let queue = harness.queue(runChild: stageOneChild(harness))
+
+    await queue.enqueue(.init(prefix: "p1", speakers: nil))
+    await waitUntil { harness.log.logs().contains { $0.contains("合成が終わりました") } }
+
+    let records = try await harness.archive.readRecords(prefix: "p1", in: harness.output)
+    let revisions = records.compactMap { record -> RevisionRecord? in
+        if case .revision(let revision) = record { return revision }
+        return nil
+    }
+    #expect(revisions.map(\.kept) == ["unavailable", "unavailable"])
+    #expect(revisions.map(\.text) == ["一人目", "二人目"])
+    #expect(try text(SessionFiles.finalURL(prefix: "p1", directory: harness.output)).contains("一人目"))
+}
+
+@Test func stageTwoResumesFromTheCandidatesFileWithoutCallingTheModelForFinishedLines() async throws {
+    let harness = Harness()
+    defer { harness.cleanUp() }
+    try await harness.seedSession("p1")
+    // 一段目まで取り込み済みで、1行目だけ合成の結果がある（二段目の途中で落ちた収録）
+    try harness.writeResult(prefix: "p1", run: 1)
+    let imported = FinalizeQueueImporter(harness: harness)
+    try await imported.importFirstRun(prefix: "p1")
+    try harness.writeCandidates(prefix: "p1", fused: [1: CandidateFusion(text: "一人目（前回の合成）", basis: "speech")])
+    let model = ScriptedModel()
+    let queue = harness.queue(fusionModel: { model })
+
+    await queue.recover(actions: [.fuse(prefix: "p1")], gaveUp: [])
+    await waitUntil { harness.log.logs().contains { $0.contains("合成が終わりました") } }
+
+    #expect(model.calledTexts == ["二人目"])
+    let final = try text(SessionFiles.finalURL(prefix: "p1", directory: harness.output))
+    #expect(final.contains("一人目（前回の合成）") && final.contains("二人目。"))
+}
+
+@Test func scanFindsNoPendingFusionOnceEveryLineHasItsRevision() async throws {
+    let harness = Harness()
+    defer { harness.cleanUp() }
+    try await harness.seedSession("p1")
+    let model = ScriptedModel()
+    let queue = harness.queue(runChild: stageOneChild(harness), fusionModel: { model })
+    await queue.enqueue(.init(prefix: "p1", speakers: nil))
+    await waitUntil { harness.log.logs().contains { $0.contains("合成が終わりました") } }
+    let called = model.calledTexts
+
+    let scanned = FinalizeRecovery.scan(rawBase: harness.rawBase)
+
+    #expect(scanned.errors.isEmpty)
+    #expect(scanned.facts.first { $0.prefix == "p1" }?.fusionPending == false)
+    #expect(called == ["一人目", "二人目"])
+}
+
+@Test func recoveryScanSeesPendingFusionOfAnImportedSession() async throws {
+    let harness = Harness()
+    defer { harness.cleanUp() }
+    try await harness.seedSession("p1")
+    try harness.writeResult(prefix: "p1", run: 1)
+    try await FinalizeQueueImporter(harness: harness).importFirstRun(prefix: "p1")
+    try harness.writeCandidates(prefix: "p1")
+
+    let scanned = FinalizeRecovery.scan(rawBase: harness.rawBase)
+
+    #expect(scanned.facts.first { $0.prefix == "p1" }?.fusionPending == true)
+    #expect(FinalizeRecovery.actions(facts: scanned.facts, recordingPrefix: nil) == [.fuse(prefix: "p1")])
+}
+
+@Test func aNewRunReplacesTheOldCandidatesSoTheOldLinesAreNotFused() async throws {
+    let harness = Harness()
+    defer { harness.cleanUp() }
+    try await harness.seedSession("p1")
+    let model = ScriptedModel()
+    let calls = Counter()
+    let queue = harness.queue(
+        runChild: { prefix, run, _, _ in
+            // 確定し直しの2回目は、新しい発話idの結果と候補を書く
+            let idPrefix = calls.next() == 1 ? "00000000" : "10000000"
+            try harness.writeResult(prefix: prefix, run: run, idPrefix: idPrefix)
+            try harness.writeCandidates(prefix: prefix, idPrefix: idPrefix)
+        }, fusionModel: { model })
+    await queue.enqueue(.init(prefix: "p1", speakers: nil))
+    await waitUntil { harness.log.logs().contains { $0.contains("合成が終わりました") } }
+    await waitUntil { await queue.state(of: "p1")?.phase == .finalized }
+    try await Task.sleep(for: .milliseconds(100))
+
+    await queue.refinalize(prefix: "p1", speakers: nil)
+    await waitUntil { model.calledTexts.count == 4 }
+    await waitUntil { harness.log.logs().filter { $0.contains("合成が終わりました") }.count == 2 }
+
+    #expect(model.calledTexts == ["一人目", "二人目", "一人目", "二人目"])
+    let records = try await harness.archive.readRecords(prefix: "p1", in: harness.output)
+    #expect(Reconciler.fold(records).map(\.layer) == [.L3, .L3])
+}
+
+@Test func unavailableFusionIsRetriedOnRecoveryOnlyOnceAModelIsAvailable() async throws {
+    let harness = Harness()
+    defer { harness.cleanUp() }
+    try await harness.seedSession("p1")
+    let noModel = harness.queue(runChild: stageOneChild(harness))
+    await noModel.enqueue(.init(prefix: "p1", speakers: nil))
+    await waitUntil { harness.log.logs().contains { $0.contains("合成が終わりました") } }
+    await waitUntil { await noModel.state(of: "p1")?.phase == .finalized }
+    let finalURL = SessionFiles.finalURL(prefix: "p1", directory: harness.output)
+
+    // modelが無いままの回復は、何も積まず何も書かない
+    let scanned = FinalizeRecovery.scan(rawBase: harness.rawBase)
+    let facts = try #require(scanned.facts.first { $0.prefix == "p1" })
+    #expect(!facts.fusionPending && facts.fusionRetryable)
+    #expect(FinalizeRecovery.actions(facts: scanned.facts, recordingPrefix: nil, modelAvailable: await noModel.fusionAvailable()).isEmpty)
+    let timedBefore = try Data(contentsOf: SessionFiles.timedURL(prefix: "p1", directory: harness.output))
+    await noModel.recover(actions: [], gaveUp: [])
+    #expect(try Data(contentsOf: SessionFiles.timedURL(prefix: "p1", directory: harness.output)) == timedBefore)
+    #expect(!(try text(finalURL)).contains("一人目。"))
+
+    // modelが使えるようになると、合成し直してL3の改訂を後勝ちで足す
+    let model = ScriptedModel()
+    let withModel = harness.queue(fusionModel: { model })
+    let actions = FinalizeRecovery.actions(
+        facts: scanned.facts, recordingPrefix: nil, modelAvailable: await withModel.fusionAvailable())
+    #expect(actions == [.fuse(prefix: "p1")])
+    await withModel.recover(actions: actions, gaveUp: [])
+    await waitUntil { (try? text(finalURL).contains("一人目。")) == true }
+
+    #expect(model.calledTexts == ["一人目", "二人目"])
+    let after = FinalizeRecovery.scan(rawBase: harness.rawBase)
+    #expect(after.facts.first { $0.prefix == "p1" }?.fusionRetryable == false)
+}
+
+private struct FinalizeQueueImporter {
+    let harness: Harness
+
+    /// 1回目の確定を、子processと一段目の取り込みだけで済ませる（二段目は走らせない）
+    func importFirstRun(prefix: String) async throws {
+        let info = CaptureSessionInfo(outputDirectory: harness.output.path, device: deviceID, deviceName: "n", owner: "山田太郎")
+        let result = try JSONFile.read(
+            FinalizeResult.self, from: CaptureSessionPaths.finalizeResultURL(sessionDirectory: harness.sessionDirectory(prefix)))!
+        _ = try await harness.archive.importFinalize(result: result, info: info, prefix: prefix, receivedAt: 0)
+    }
 }

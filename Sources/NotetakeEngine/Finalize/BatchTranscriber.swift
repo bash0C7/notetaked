@@ -3,13 +3,12 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import NotetakeCore
-import NotetakeEngine
 import Speech
 
 /// 文字起こしへ渡す入力。16kHz monoのFloat32を一定の長さずつ読み、文字起こしの入力形式へ変換する。
 /// 入力は引き取り型で、文字起こしが次を求めた時にだけ読む。読む速さが文字起こしの速さに合うため、
 /// 長い収録でも変換済みの音声が溜まらない
-@available(macOS 26, *)
+@available(macOS 26, iOS 26, *)
 struct PCMChunkSequence: AsyncSequence, Sendable {
     typealias Element = AnalyzerInput
 
@@ -72,35 +71,63 @@ struct PCMChunkSequence: AsyncSequence, Sendable {
 }
 
 /// 生音声の全sampleを先頭から文字起こしし、確定した結果ごとにrun（時間範囲付きのテキスト片）を返す
-@available(macOS 26, *)
-enum BatchTranscriber {
-    /// 時刻は音声の先頭からのms。`progress`は読み終えた割合（0...1）
-    static func transcribe(
+@available(macOS 26, iOS 26, *)
+public enum BatchTranscriber {
+    /// `SpeechTranscriber`（S）で認識する。時刻は音声の先頭からのms。`progress`は読み終えた割合（0...1）
+    public static func transcribe(
         source: MappedPCMSampleSource, locale: Locale, progress: @escaping @Sendable (Double) -> Void
     ) async throws -> [TranscribedPhrase] {
         // 一度もsampleを渡さないfinalizeは無音入力でハングするため、空の音声は文字起こししない
         guard source.sampleCount > 0 else { return [] }
         let transcriber = Transcriber.makeTranscriber(locale: locale, reportingOptions: [])
-        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+        return try await analyze(module: transcriber, source: source, progress: progress) {
+            var phrases: [TranscribedPhrase] = []
+            for try await result in transcriber.results where result.isFinal {
+                phrases.append(phrase(of: Transcriber.makePiece(from: result, origin: origin)))
+            }
+            return phrases
+        }
+    }
+
+    /// `DictationTranscriber`（D）で認識する。確定を細かく切る`frequentFinalization`は、
+    /// Sの確定と時刻で組にする粒度を揃えるため（ライブと同じ設定）
+    public static func transcribeDictation(
+        source: MappedPCMSampleSource, locale: Locale, progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> [TranscribedPhrase] {
+        guard source.sampleCount > 0 else { return [] }
+        let transcriber = Transcriber.makeDictationTranscriber(locale: locale)
+        return try await analyze(module: transcriber, source: source, progress: progress) {
+            var phrases: [TranscribedPhrase] = []
+            for try await result in transcriber.results where result.isFinal {
+                phrases.append(phrase(of: Transcriber.makePiece(from: result, origin: origin)))
+            }
+            return phrases
+        }
+    }
+
+    /// 時刻を音声の先頭からのmsにするため、originはepoch 0
+    private static let origin = Date(timeIntervalSince1970: 0)
+
+    private static func phrase(of piece: TranscriptPiece) -> TranscribedPhrase {
+        TranscribedPhrase(runs: piece.runs, confidence: piece.confidence)
+    }
+
+    private static func analyze(
+        module: any SpeechModule, source: MappedPCMSampleSource, progress: @escaping @Sendable (Double) -> Void,
+        collect: @escaping @Sendable () async throws -> [TranscribedPhrase]
+    ) async throws -> [TranscribedPhrase] {
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
             throw TranscriberError.noCompatibleAudioFormat
         }
         // 生音声と文字起こしの入力のsample rateが同じ前提で、時刻をsample番号へ直している
         guard format.sampleRate == Double(CapturePCM.sampleRate) else {
             throw BatchTranscriberError.unsupportedSampleRate(format.sampleRate)
         }
-        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let analyzer = SpeechAnalyzer(modules: [module])
         let inputs = PCMChunkSequence(
             source: source, targetSampleRate: format.sampleRate, targetCommonFormat: format.commonFormat,
             progress: progress)
-        let results = transcriber.results
-        let collector = Task { () throws -> [TranscribedPhrase] in
-            var phrases: [TranscribedPhrase] = []
-            for try await result in results where result.isFinal {
-                let piece = Transcriber.makePiece(from: result, origin: Date(timeIntervalSince1970: 0))
-                phrases.append(TranscribedPhrase(runs: piece.runs, confidence: piece.confidence))
-            }
-            return phrases
-        }
+        let collector = Task { try await collect() }
         do {
             try await analyzer.start(inputSequence: inputs)
             try await analyzer.finalizeAndFinishThroughEndOfInput()
@@ -113,7 +140,7 @@ enum BatchTranscriber {
     }
 }
 
-enum BatchTranscriberError: Error, Equatable {
+public enum BatchTranscriberError: Error, Equatable {
     case unsupportedSampleRate(Double)
 }
 #endif

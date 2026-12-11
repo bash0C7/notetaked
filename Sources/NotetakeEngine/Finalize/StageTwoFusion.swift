@@ -1,0 +1,74 @@
+import Foundation
+import NotetakeCore
+
+/// 収録後の確定（L3）の二段目。`candidates.jsonl`の発話ごとに、2系統の候補を端末上のLLMで1文に合成する。
+/// ライブの`FusionWorker`と違い、待ち行列も諦める上限も持たず、全行を直列に合成する（一段目の`final.md`が既にあるため、
+/// 所要時間に上限を設けない）。1件ごとの規則（空の候補・timeout・作りすぎ検査）は`FusionExecution`でライブと共有する。
+/// 候補の`alternatives`は使わない（spikeで合成のCERが悪化した）
+public enum StageTwoFusion {
+    /// 合成への文脈にする直前の発話の数
+    private static let contextLimit = 5
+
+    /// 合成の結果を行ごとに`candidates.jsonl`へ追記し、全行の結果を返す。
+    /// 結果のある行は読み直すだけでmodelを呼ばないので、途中で落ちた後の再実行は続きから始まる。
+    /// ただし`.kept(.unavailable)`の結果は、modelがあれば合成し直す（modelが無かった時の暫定の結果のため）。
+    /// - Parameter model: nilなら（Apple Intelligenceが無効）modelを呼ばず、合成していない行を`.kept(.unavailable)`にする
+    /// - Parameter only: 指定すれば、その発話の行だけを扱う（確定し直しで置き換わった古い行を合成しない）
+    /// - Parameter timeout: 1件ごとのmodelの待ち
+    /// - Parameter progress: 結果が出た行の割合（0...1）。済んでいる行は数えない
+    public static func run(
+        candidatesURL: URL, model: FusionModel?, glossary: Glossary, only: Set<UUID>? = nil,
+        timeout: Duration = .seconds(10), progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> [UUID: FusionOutcome] {
+        let lines = try CandidatesFile.read(from: candidatesURL).filter { only?.contains($0.utterance) ?? true }
+        // 文脈は発話の時系列順。2つのsourceの行が混ざっていても、直前の発話を並べられる
+        let ordered = lines.enumerated().sorted {
+            ($0.element.primary.startMS, $0.offset) < ($1.element.primary.startMS, $1.offset)
+        }.map(\.element)
+        let total = ordered.filter { needsFusion($0, model: model) }.count
+        var done = 0
+        var outcomes: [UUID: FusionOutcome] = [:]
+        var sentences: [String] = []
+        progress(total == 0 ? 1 : 0)
+        for line in ordered {
+            let outcome: FusionOutcome
+            if !needsFusion(line, model: model), let existing = line.fused.flatMap(FusionOutcome.init) {
+                outcome = existing
+            } else {
+                try Task.checkCancellation()
+                outcome = await fuse(
+                    line, model: model, context: Array(sentences.suffix(contextLimit)), glossary: glossary,
+                    timeout: timeout)
+                var fused = line
+                fused.fused = outcome.candidateFusion
+                try CandidatesFile.append(fused, to: candidatesURL)
+                done += 1
+                progress(Double(done) / Double(total))
+            }
+            outcomes[line.utterance] = outcome
+            let sentence: String
+            switch outcome {
+            case .fused(let text, _): sentence = text
+            case .kept: sentence = line.primary.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if !sentence.isEmpty { sentences.append(sentence) }
+        }
+        return outcomes
+    }
+
+    /// 結果が無い行。`.kept(.unavailable)`の行は、modelが使えるようになったら合成し直す（modelが無いままなら済みのまま）
+    private static func needsFusion(_ line: CandidatesLine, model: FusionModel?) -> Bool {
+        guard let outcome = line.fused.flatMap(FusionOutcome.init) else { return true }
+        if case .kept(.unavailable) = outcome { return model != nil }
+        return false
+    }
+
+    private static func fuse(
+        _ line: CandidatesLine, model: FusionModel?, context: [String], glossary: Glossary, timeout: Duration
+    ) async -> FusionOutcome {
+        guard let model else { return .kept(reason: .unavailable) }
+        let request = FusionRequest(
+            primary: line.primary, secondaries: line.secondaries, context: context, glossary: glossary.all)
+        return await FusionExecution.outcome(model: model, request: request, timeout: timeout)
+    }
+}

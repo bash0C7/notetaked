@@ -463,7 +463,8 @@ actor ServeSession {
             await control.send(.log("確定していない収録を調べられません: \(error)"))
         }
         await finalizer.recover(
-            actions: FinalizeRecovery.actions(facts: scanned.facts, recordingPrefix: currentPrefix),
+            actions: FinalizeRecovery.actions(
+                facts: scanned.facts, recordingPrefix: currentPrefix, modelAvailable: await finalizer.fusionAvailable()),
             gaveUp: FinalizeRecovery.gaveUp(facts: scanned.facts, recordingPrefix: currentPrefix))
     }
 

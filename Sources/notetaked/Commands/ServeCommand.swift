@@ -86,7 +86,8 @@ struct Serve: AsyncParsableCommand {
                 readActual: { try? JSONFile.read(CaptureActualState.self, from: CaptureStatePaths.captureActualURL) },
                 now: Date.init,
                 sleep: { try await Task.sleep(for: .seconds($0)) },
-                emit: { await stdioControl.send($0) }))
+                emit: { await stdioControl.send($0) },
+                fusionModel: { FoundationModelFuser.makeIfAvailable() }))
         let session = ServeSession(
             outputDirectory: outputURL, owner: owner, sourceOption: sourceOption,
             locale: selectedLocale, control: stdioControl, device: device,

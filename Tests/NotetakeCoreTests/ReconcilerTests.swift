@@ -184,8 +184,10 @@ private func seg(
 
 // MARK: - revision
 
-private func revision(_ id: UUID, _ layer: Layer, _ text: String, basis: String? = nil, kept: String? = nil) -> Record {
-    .revision(RevisionRecord(segment: id, layer: layer, text: text, basis: basis, kept: kept))
+private func revision(
+    _ id: UUID, _ layer: Layer, _ text: String, basis: String? = nil, kept: String? = nil, keptDetail: String? = nil
+) -> Record {
+    .revision(RevisionRecord(segment: id, layer: layer, text: text, basis: basis, kept: kept, keptDetail: keptDetail))
 }
 
 @Test func revisionReplacesUtteranceTextAndLayer() {
@@ -266,8 +268,28 @@ private func revision(_ id: UUID, _ layer: Layer, _ text: String, basis: String?
     #expect(line.contains("\"t\":\"revision\""))
     #expect(line.contains("\"layer\":\"L2\""))
     #expect(try NDJSON.decode(line) == record)
-    let kept = revision(id, .L2, "文", kept: "failed: timeout")
-    #expect(try NDJSON.decode(try NDJSON.encode(kept)) == kept)
+    let kept = revision(id, .L2, "文", kept: "failed", keptDetail: "timeout")
+    let keptLine = try NDJSON.encode(kept)
+    #expect(keptLine.contains("\"kept\":\"failed\""))
+    #expect(keptLine.contains("\"kept_detail\":\"timeout\""))
+    #expect(try NDJSON.decode(keptLine) == kept)
+}
+
+@Test func revisionOfProvisionalSegmentVanishesOnceTheFinalizedRunIsImported() {
+    let provisionalID = UUID()
+    let finalID = UUID()
+    let provisional = seg(id: provisionalID, device: "mac1", start: 0, end: 1000, text: "暫定")
+    let l2 = revision(provisionalID, .L2, "暫定の合成")
+    #expect(Reconciler.fold([provisional, l2]).map(\.text) == ["暫定の合成"])
+
+    let finalSegment = Record.segment(
+        Segment(
+            id: finalID, session: "s1", seq: 1, device: "mac1", deviceName: "mac1", owner: "小芝", platform: .mac,
+            source: .mic, input: .test, start: 0, end: 1000, text: "確定", pass: .final, run: 1))
+    let finalized = Record.finalized(FinalizedRecord(run: 1, device: "mac1", sources: [.mic]))
+    let folded = Reconciler.fold([provisional, l2, finalSegment, finalized])
+    #expect(folded.map(\.text) == ["確定"])
+    #expect(folded.map(\.id) == [finalID])
 }
 
 @Test func legacySegmentWithoutLayerDecodesAsL1() throws {

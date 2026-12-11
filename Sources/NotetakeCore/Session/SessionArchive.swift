@@ -112,6 +112,22 @@ public actor SessionArchive {
             skipped: skipped)
     }
 
+    /// 二段目の合成の結果（L3の改訂）を`timed.jsonl`へ1回の書き込みで足し、`final.md`を書き直す。
+    /// 既にL3の改訂がある発話（`unavailable`の改訂は除く。合成し直した結果が後勝ちで置き換える）の分は足さないので、落ちた後にやり直しても二重に書かない。
+    /// 足す改訂が無くても`final.md`は書き直す
+    public func applyRevisions(_ revisions: [RevisionRecord], prefix: String, in directory: URL) throws {
+        guard prefix != currentPrefix else { throw SessionArchiveError.recording(prefix) }
+        var revised = StageTwoPlan.settledIDs(records: try readRecords(prefix: prefix, in: directory))
+        var fresh: [Record] = []
+        for revision in revisions where revised.insert(revision.segment).inserted {
+            fresh.append(.revision(revision))
+        }
+        if !fresh.isEmpty {
+            try TimedFile.append(fresh, to: SessionFiles.timedURL(prefix: prefix, directory: directory))
+        }
+        try renderFinal(prefix: prefix, in: directory)
+    }
+
     /// 確定済みの収録の話者に名前を付ける。名前は`timed.jsonl`の`speaker_name`に回の番号を付けて残し、
     /// `speakers.json`と`final.md`を書き直す。空の名前は取り消し
     public func renameSpeaker(
