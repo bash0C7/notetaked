@@ -151,6 +151,12 @@ public actor LiveSessionPipeline {
             let writer = try RawAudioWriter(directory: configuration.captureDirectory, source: configuration.source)
             writer.noteDevice(configuration.input)
             self.writer = writer
+            // 収録後の確定（L3）と、落ちた後の続きが、出力先と端末・ownerを辿るための記録（Macのserveが書く`session.json`と同じ）
+            try JSONFile.write(
+                CaptureSessionInfo(
+                    outputDirectory: configuration.outputDirectory.path, device: configuration.deviceID,
+                    deviceName: configuration.deviceName, owner: configuration.owner),
+                to: CaptureSessionPaths.sessionInfoURL(sessionDirectory: configuration.captureDirectory))
             let outputs = try await transcriber.start()
             phase = .recording
             forwardTask = Task {

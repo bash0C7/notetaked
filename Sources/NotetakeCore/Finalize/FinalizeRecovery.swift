@@ -89,7 +89,16 @@ public enum FinalizeRecovery {
     public static func scan(
         rawBase: URL = URL(fileURLWithPath: NSTemporaryDirectory())
     ) -> (facts: [RawSessionFacts], errors: [String]) {
-        let root = rawBase.appendingPathComponent("notetake-capture")
+        scan(captureRoot: rawBase.appendingPathComponent("notetake-capture"))
+    }
+
+    /// 生音声ディレクトリの親（`<captureRoot>/<prefix>/`）を直接指す版。iPhoneは生音声を`Application Support`に置くため、
+    /// 一時ディレクトリ配下の`notetake-capture`とは場所が違う。
+    /// - Parameter outputDirectory: 指定すれば、`session.json`の出力先でなくこちらを読む（iPhoneはappのcontainerのpathが
+    ///   変わりうるため、書いた時の絶対pathを信じない）
+    public static func scan(
+        captureRoot root: URL, outputDirectory fixedOutputDirectory: URL? = nil
+    ) -> (facts: [RawSessionFacts], errors: [String]) {
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
         var facts: [RawSessionFacts] = []
         var errors: [String] = []
@@ -108,7 +117,7 @@ public enum FinalizeRecovery {
                     continue
                 }
                 fact.hasSessionInfo = true
-                let outputDirectory = URL(fileURLWithPath: info.outputDirectory)
+                let outputDirectory = fixedOutputDirectory ?? URL(fileURLWithPath: info.outputDirectory)
                 let timedURL = SessionFiles.timedURL(prefix: prefix, directory: outputDirectory)
                 if FileManager.default.fileExists(atPath: timedURL.path) {
                     fact.timedExists = true

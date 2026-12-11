@@ -106,6 +106,15 @@ public enum OfflineSpeakerDiarization {
         }
     }
 
+    /// 話者分離のmodelを取得して使える形にしておく（取得済みなら読み込むだけ）。音声も文字も送らず、modelだけを
+    /// FluidAudioの配布元から取る。取得できなければthrowする（通信できない時に、確定の前に話者分離なしへ切り替える判断に使う）
+    public static func ensureModels(computeUnits: MLComputeUnits = defaultComputeUnits) async throws {
+        let manager = OfflineDiarizerManager(config: .default)
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = computeUnits
+        try await manager.prepareModels(configuration: configuration)
+    }
+
     private static func runOffline(
         source: MappedPCMSampleSource, speakers: Int?, tuning: DiarizerTuning, computeUnits: MLComputeUnits,
         progress: @escaping @Sendable (Double) -> Void

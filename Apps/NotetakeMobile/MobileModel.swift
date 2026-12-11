@@ -56,6 +56,8 @@ final class MobileModel {
 
     private let recorder = Recorder()
     private let livePipeline = MobileLivePipeline()
+    /// 収録後の確定（L3の二段）。合成のgateはライブの合成と共有する
+    let finalizer: MobileFinalizer
     /// 直前に使った収録のprefix。同じ秒に開始と区切りが重なってもprefixが衝突しないよう、開始時刻をずらすのに使う
     private var lastPrefix: String?
     /// 収録中の認識の系統。収録の始めに、Dの資材を用意できたかで決める
@@ -83,6 +85,7 @@ final class MobileModel {
     private static let retentionIntervalMS: Int64 = 86_400_000
 
     init() {
+        finalizer = MobileFinalizer(gate: livePipeline.gate)
         if let data = try? Data(contentsOf: Self.watchStatusURL()),
             let json = String(data: data, encoding: .utf8),
             let saved = try? WatchStatusSnapshot.decode(json: json)
@@ -93,6 +96,8 @@ final class MobileModel {
         connectWatch()
         didBecomeActive()
         refreshRecordings()
+        // 前回の起動で確定し切れなかった収録（落ちた・打ち切られた）を、続きから確定する
+        finalizer.recoverAtLaunch()
     }
 
     /// `Documents/watch-status.json`。更新のたびに保存し、起動時に読み戻す
@@ -294,6 +299,7 @@ final class MobileModel {
 
     /// 起動時と前面になった時に呼ぶ。受け取り箱の小片を回収し、保持期間を過ぎたものを消す
     func didBecomeActive() {
+        finalizer.didBecomeActive()
         applyListeningDecision()
         recoverInbox()
         applyRetentionIfDue()
@@ -510,6 +516,8 @@ final class MobileModel {
         Task { @MainActor in
             await pipeline.settled()
             self.refreshRecordings()
+            // ライブの合成が済んでから確定する（閉じた収録の`timed.jsonl`への書き込みが、確定の取り込みと重ならないように）
+            self.finalizer.enqueue(prefix: pipeline.prefix)
         }
     }
 

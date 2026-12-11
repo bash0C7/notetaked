@@ -38,9 +38,11 @@ struct ContentView: View {
                     }
                     ForEach(model.recordings) { entry in
                         NavigationLink {
-                            RecordingLiveTextView(entry: entry)
+                            RecordingDetailView(entry: entry, finalizer: model.finalizer)
                         } label: {
-                            RecordingRow(entry: entry)
+                            RecordingRow(
+                                entry: entry,
+                                status: model.finalizer.statusText(prefix: entry.prefix, entry: entry))
                         }
                     }
                 }
@@ -72,6 +74,8 @@ struct ContentView: View {
             }
             .navigationTitle("Notetake")
             .refreshable { model.refreshRecordings() }
+            // 確定の完了・生音声の削除で一覧の状態が変わる
+            .onChange(of: model.finalizer.revision) { model.refreshRecordings() }
         }
     }
 }
@@ -113,40 +117,14 @@ private struct LiveTranscriptSection: View {
 
 private struct RecordingRow: View {
     let entry: RecordingEntry
+    let status: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(entry.title)
-            if entry.deviceMark != nil {
-                Text("iPhone")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
+            Text(entry.deviceMark != nil ? "iPhone　\(status)" : status)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
-    }
-}
-
-/// 収録の`live.txt`（収録中に確定した文。1行1発話）の表示
-struct RecordingLiveTextView: View {
-    let entry: RecordingEntry
-    @State private var text = ""
-
-    var body: some View {
-        ScrollView {
-            Group {
-                if text.isEmpty {
-                    Text("発話はありません")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(text)
-                        .textSelection(.enabled)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding()
-        }
-        .navigationTitle(entry.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { text = MobileRecordingStore.liveText(prefix: entry.prefix) }
     }
 }

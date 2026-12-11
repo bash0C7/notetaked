@@ -74,7 +74,12 @@ targets:
       properties:
         UILaunchScreen: {}
         NSMicrophoneUsageDescription: 会議の音声を文字起こしするためにマイクを使います。
-        UIBackgroundModes: [audio]
+        # processing: 収録後の確定を前面を離れても続ける（BGContinuedProcessingTask）
+        UIBackgroundModes: [audio, processing]
+        # BGContinuedProcessingTaskは識別子にbundle IDを含める（ヘッダの規定）。ワイルドカードの登録が通らない時のために固定名も許可する
+        BGTaskSchedulerPermittedIdentifiers:
+          - io.github.bash0c7.notetake.ios.finalize.*
+          - io.github.bash0c7.notetake.ios.finalize
         # Documents（収録の読み物・記録）を「ファイル」appから見せ、その場で開けるようにする
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true

@@ -1,0 +1,431 @@
+import NotetakeCore
+import XCTest
+
+@testable import NotetakeEngine
+
+private func makeItem(_ text: String, _ start: Int64, _ end: Int64, dictation: String) -> DualBatchTranscriber.Item {
+    (
+        TranscribedPhrase(runs: [TranscriptRun(text: text, startMS: start, endMS: end)], confidence: nil),
+        [
+            FusionCandidate(engine: .speech, text: text, startMS: start, endMS: end),
+            FusionCandidate(engine: .dictation, text: dictation, startMS: start, endMS: end),
+        ]
+    )
+}
+
+private actor Spy {
+    private(set) var speakerArguments: [Int?] = []
+    private(set) var diarizeCalls = 0
+    func diarize(_ speakers: Int?) { speakerArguments.append(speakers); diarizeCalls += 1 }
+}
+
+private func fakeEngines(spy: Spy = Spy(), failTranscribe: (any Error)? = nil) -> FinalizeEngines {
+    FinalizeEngines(
+        transcribe: { _, _ in
+            if let failTranscribe { throw failTranscribe }
+            return [makeItem("一つ目", 0, 1_000, dictation: "ひとつめ"), makeItem("二つ目", 1_000, 2_000, dictation: "ふたつめ")]
+        },
+        diarize: { _, speakers, _ in
+            await spy.diarize(speakers)
+            return OfflineSpeakerDiarization.Output(
+                turns: [SpeakerTurn(speaker: "S1", startMS: 0, endMS: 1_000), SpeakerTurn(speaker: "S2", startMS: 1_000, endMS: 2_000)],
+                centroids: ["S1": [1, 0], "S2": [0, 1]])
+        })
+}
+
+
+/// iPhoneの収録後の確定（`StandaloneFinalizer`）。収録は本物の`LiveSessionPipeline`で作り（偽の認識）、
+/// 一段目の認識と話者分離は偽のengineで差し替える。Speechの使えないiOSシミュレーターでも走る
+final class FinalizeRecoveryEngineTests: XCTestCase {
+    private let owner = "私"
+    private let input = InputDevice(name: "iPhoneのマイク", uid: "iphone-mic", spatial: false)
+    private var root: URL!
+    private var documents: URL { root.appendingPathComponent("Documents", isDirectory: true) }
+    private var captureRoot: URL { root.appendingPathComponent("capture", isDirectory: true) }
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    // MARK: - 道具
+
+    /// 2秒の収録（L1が2発話）を、本物のpipelineで作って閉じる。生音声・`session.json`・`timed.jsonl`・`final.md`が揃う
+    @discardableResult
+    private func record(prefix: String = "2026-12-11_153045-iphone") async throws -> String {
+        let speech = ScriptedRecognizer()
+        let clock = TestClock()
+        let transcriber = DualLiveTranscriber(
+            speech: speech, dictation: nil, inputFormat: ScriptedRecognizer.format, tickMS: 10, nowMS: { clock.now })
+        let pipeline = try LiveSessionPipeline(
+            configuration: .init(
+                prefix: prefix, outputDirectory: documents,
+                captureDirectory: captureRoot.appendingPathComponent(prefix, isDirectory: true), source: .mic,
+                platform: .ios, deviceID: "iphone-1", deviceName: "テストのiPhone", owner: owner, input: input),
+            transcriber: transcriber, fusion: SharedFusion(model: { nil }))
+        try await pipeline.begin()
+        for (index, text) in ["いち", "に"].enumerated() {
+            await pipeline.feed(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000 + Int64(index) * 1_000)
+            await speech.emit(text, Int64(index) * 1_000, Int64(index + 1) * 1_000, final: true)
+        }
+        await pipeline.stop()
+        await pipeline.settled()
+        return prefix
+    }
+
+    private func finalizer(
+        engines: @escaping @Sendable (CaptureSessionInfo, Glossary, @escaping @Sendable (String) -> Void) async throws -> FinalizeEngines,
+        model: (any FusionModel)? = nil, now: @escaping @Sendable () -> Date = { Date() },
+        glossary: @escaping @Sendable (String) -> Glossary = { GlossarySources.assemble(base: Glossary(), owner: $0, pastSpeakerNames: []) }
+    ) -> StandaloneFinalizer {
+        StandaloneFinalizer(
+            configuration: .init(
+                captureRoot: captureRoot, outputDirectory: documents, engines: engines, fusionModel: { model },
+                glossary: glossary, now: now))
+    }
+
+    private func finalizer(
+        _ engines: FinalizeEngines, model: (any FusionModel)? = nil, now: @escaping @Sendable () -> Date = { Date() }
+    ) -> StandaloneFinalizer {
+        finalizer(engines: { _, _, _ in engines }, model: model, now: now)
+    }
+
+    private func text(_ prefix: String, _ suffix: String) throws -> String {
+        try String(contentsOf: documents.appendingPathComponent("\(prefix).\(suffix)"), encoding: .utf8)
+    }
+
+    private func records(_ prefix: String) throws -> [Record] {
+        SessionTranscript.records(timedText: try text(prefix, "timed.jsonl"))
+    }
+
+    private func exists(_ prefix: String, _ suffix: String) -> Bool {
+        FileManager.default.fileExists(atPath: documents.appendingPathComponent("\(prefix).\(suffix)").path)
+    }
+
+    private var noProgress: @Sendable (FinalizeUpdate) -> Void { { _ in } }
+
+    // MARK: - 一段目
+
+    func testAnUnfinalizedRecordingIsRecoveredFromItsRawAudioAndTheRawAudioIsKept() async throws {
+        let prefix = try await record()
+        XCTAssertTrue(try text(prefix, "final.md").contains("いち"), "停止時のfinal.mdはライブの文")
+        let target = finalizer(fakeEngines())
+
+        let before = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(before.actions, [.finalize(prefix: prefix)])
+
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+
+        let final = try text(prefix, "final.md")
+        XCTAssertTrue(final.contains("一つ目") && final.contains("二つ目"), "L3の一段目がfinal.mdを上書きする")
+        XCTAssertFalse(final.contains("いち"))
+        XCTAssertTrue(final.contains("話者1") && final.contains("話者2"))
+        let speakers = try await target.speakers(prefix: prefix)
+        XCTAssertEqual(speakers?.run, 1)
+        XCTAssertEqual(speakers?.speakers.count, 2)
+        let candidates = try CandidatesFile.read(from: documents.appendingPathComponent("\(prefix).candidates.jsonl"))
+        XCTAssertEqual(candidates.map(\.primary.text), ["一つ目", "二つ目"])
+        XCTAssertEqual(candidates.first?.secondaries.map(\.text), ["ひとつめ"])
+        XCTAssertTrue(StandaloneFinalizer.hasRawAudio(prefix: prefix, captureRoot: captureRoot), "一段目の後もすぐ消さない")
+        XCTAssertTrue(exists(prefix, "candidates.jsonl"))
+
+        // 二段目が残っているので、次の起動ではfuseになる
+        let after = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(after.actions, [.fuse(prefix: prefix)])
+    }
+
+    func testAStaleFinalMarkdownIsRewrittenFromTheRecords() async throws {
+        let prefix = try await record()
+        let target = finalizer(fakeEngines(), model: FakeFusionModel.echo())
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+        try await target.fuse(prefix: prefix, progress: noProgress)
+        try FileManager.default.removeItem(at: documents.appendingPathComponent("\(prefix).final.md"))
+
+        let recovery = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(recovery.actions, [.render(prefix: prefix)])
+        try await target.repair(prefix: prefix)
+
+        XCTAssertTrue(try text(prefix, "final.md").contains("一つ目"))
+    }
+
+    func testARecordingThatIsStillBeingRecordedIsNotRecovered() async throws {
+        let prefix = try await record()
+        let recovery = await finalizer(fakeEngines()).recovery(recordingPrefix: prefix)
+        XCTAssertEqual(recovery.actions, [])
+    }
+
+    func testAResultThatWasWrittenButNotImportedIsImportedWithoutRecognizingAgain() async throws {
+        let prefix = try await record()
+        let captureDirectory = captureRoot.appendingPathComponent(prefix)
+        // 一段目が`finalize.json`まで書いて、取り込みの前に落ちた状態
+        let output = try await FinalizeRunner.run(
+            sessionDirectory: captureDirectory, run: 1, speakers: nil, engines: fakeEngines(), progress: { _, _, _ in })
+        try CandidatesFile.write(output.candidates, to: SessionFiles.nextCandidatesURL(prefix: prefix, directory: documents))
+        try JSONFile.write(output.result, to: CaptureSessionPaths.finalizeResultURL(sessionDirectory: captureDirectory))
+        let spy = Spy()
+        let target = finalizer(fakeEngines(spy: spy, failTranscribe: CancellationError()))
+
+        let recovery = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(recovery.actions, [.importResult(prefix: prefix, run: 1)])
+        try await target.finalize(prefix: prefix, speakers: nil, importOnly: true, progress: noProgress)
+
+        XCTAssertTrue(try text(prefix, "final.md").contains("一つ目"))
+        XCTAssertTrue(exists(prefix, "candidates.jsonl"), "候補は取り込みの前に置き換わる")
+        XCTAssertFalse(exists(prefix, "candidates.next.jsonl"))
+        let diarizeCalls = await spy.diarizeCalls
+        XCTAssertEqual(diarizeCalls, 0, "取り込みだけで、認識も話者分離も行わない")
+    }
+
+    func testRefinalizingWithASpeakerCountPassesItToTheDiarizerAndStartsANewRun() async throws {
+        let prefix = try await record()
+        let spy = Spy()
+        let target = finalizer(fakeEngines(spy: spy))
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+
+        try await target.finalize(prefix: prefix, speakers: 3, manual: true, progress: noProgress)
+
+        let arguments = await spy.speakerArguments
+        XCTAssertEqual(arguments, [nil, 3])
+        let speakers = try await target.speakers(prefix: prefix)
+        XCTAssertEqual(speakers?.run, 2)
+    }
+
+    // MARK: - 縮退
+
+    func testWithoutTheDiarizerModelEveryUtteranceIsTheOwnerAndTheReasonIsKept() async throws {
+        let prefix = try await record()
+        let spy = Spy()
+        let target = finalizer(engines: { _, _, notice in
+            await fakeEngines(spy: spy).withoutDiarizerFallback(
+                owner: "私", prepare: { throw URLError(.notConnectedToInternet) }, notice: notice)
+        })
+
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+
+        let diarizeCalls = await spy.diarizeCalls
+        XCTAssertEqual(diarizeCalls, 0, "modelを用意できなければ話者分離を呼ばない")
+        let final = try text(prefix, "final.md")
+        XCTAssertTrue(final.contains("一つ目") && final.contains("二つ目"))
+        XCTAssertFalse(final.contains("話者1"))
+        XCTAssertTrue(final.contains("私"))
+        let notices = await target.notices(prefix: prefix)
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertTrue(notices[0].contains("話者分離"))
+        XCTAssertFalse(notices[0].contains("一つ目"), "通知に発話の本文を入れない")
+        let speakers = try await target.speakers(prefix: prefix)
+        XCTAssertEqual(speakers?.speakers.count, 0)
+    }
+
+    func testADiarizerFailureDuringTheRunFallsBackButCancellationDoesNot() async throws {
+        let failing = FinalizeEngines(
+            transcribe: { _, _ in [makeItem("一つ目", 0, 1_000, dictation: "ひとつめ")] },
+            diarize: { _, _, _ in throw URLError(.cannotConnectToHost) })
+        let notices = NoticeLog()
+        let fallback = await failing.withoutDiarizerFallback(owner: "私", prepare: {}, notice: { notices.add($0) })
+        let output = try await fallback.diarize(try MappedPCMSampleSource(url: try silence()), nil) { _ in }
+        XCTAssertEqual(output.turns, [])
+        XCTAssertEqual(notices.all.count, 1)
+
+        let cancelled = FinalizeEngines(
+            transcribe: { _, _ in [] }, diarize: { _, _, _ in throw CancellationError() })
+        let kept = await cancelled.withoutDiarizerFallback(owner: "私", prepare: {}, notice: { notices.add($0) })
+        do {
+            _ = try await kept.diarize(try MappedPCMSampleSource(url: try silence()), nil) { _ in }
+            XCTFail("取り消しは縮退せず投げる")
+        } catch is CancellationError {}
+        XCTAssertEqual(notices.all.count, 1)
+    }
+
+    private final class NoticeLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [String] = []
+        func add(_ value: String) { lock.withLock { items.append(value) } }
+        var all: [String] { lock.withLock { items } }
+    }
+
+    private func silence() throws -> URL {
+        let url = root.appendingPathComponent("silence-\(UUID().uuidString).pcm")
+        try CapturePCM.encode([Float](repeating: 0, count: 16_000)).write(to: url)
+        return url
+    }
+
+    // MARK: - 失敗
+
+    func testRepeatedAutomaticFailuresGiveUpButManualAndCancelledRunsAreNotCounted() async throws {
+        let prefix = try await record()
+        let failing = finalizer(fakeEngines(failTranscribe: URLError(.badServerResponse)))
+
+        for _ in 0..<2 {
+            do {
+                try await failing.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+                XCTFail("失敗するはず")
+            } catch is URLError {}
+        }
+        do { try await failing.finalize(prefix: prefix, speakers: nil, manual: true, progress: noProgress) } catch {}
+        let cancelling = finalizer(fakeEngines(failTranscribe: CancellationError()))
+        do { try await cancelling.finalize(prefix: prefix, speakers: nil, progress: noProgress) } catch {}
+
+        var recovery = await failing.recovery(recordingPrefix: nil)
+        XCTAssertEqual(recovery.actions, [.finalize(prefix: prefix)], "2回の失敗では諦めない")
+
+        for _ in 0..<2 { do { try await failing.finalize(prefix: prefix, speakers: nil, progress: noProgress) } catch {} }
+        recovery = await failing.recovery(recordingPrefix: nil)
+        XCTAssertEqual(recovery.actions, [])
+        XCTAssertEqual(recovery.gaveUp, [prefix])
+    }
+
+    // MARK: - 二段目
+
+    func testStageTwoContinuesFromTheCandidatesWithoutFusingFinishedLinesAgain() async throws {
+        let prefix = try await record()
+        let model = FakeFusionModel { FusionReply(text: $0.secondaries.first?.text ?? $0.primary.text, basis: .dictation) }
+        let target = finalizer(fakeEngines(), model: model)
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+
+        // 1行目の合成の結果だけを`candidates.jsonl`へ書いて落ちた状態
+        let candidatesURL = documents.appendingPathComponent("\(prefix).candidates.jsonl")
+        var first = try XCTUnwrap(try CandidatesFile.read(from: candidatesURL).first)
+        first.fused = CandidateFusion(text: "ひとつめ", basis: "dictation")
+        try CandidatesFile.append(first, to: candidatesURL)
+        let recovery = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(recovery.actions, [.fuse(prefix: prefix)])
+
+        let revised = try await target.fuse(prefix: prefix, progress: noProgress)
+
+        XCTAssertEqual(revised, 2)
+        let requests = await model.requests
+        XCTAssertEqual(requests.map(\.primary.text), ["二つ目"], "結果のある行はmodelを呼ばない")
+        let final = try text(prefix, "final.md")
+        XCTAssertTrue(final.contains("ひとつめ") && final.contains("ふたつめ"))
+        let revisions = try records(prefix).compactMap { if case .revision(let r) = $0, r.layer == .L3 { r } else { nil } }
+        XCTAssertEqual(revisions.count, 2)
+        let after = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(after.actions, [])
+        let again = try await target.fuse(prefix: prefix, progress: noProgress)
+        XCTAssertEqual(again, 0)
+    }
+
+    func testStageTwoReportsProgressAndGivesTheModelTheOwnerAndPastSpeakerNamesAsGlossary() async throws {
+        let prefix = try await record()
+        // 過去の収録で付けた名前は、Documentsの`*.speakers.json`から引く
+        let past = SpeakersFile(
+            run: 1, speakers: [.init(id: "s1", source: .mic, name: "山田", speechSeconds: 3, excerpt: "", firstStartMS: 0, centroid: [])])
+        try past.write(to: SpeakersFile.url(prefix: "2026-12-01_100000", directory: documents))
+        let model = FakeFusionModel.echo()
+        let documents = self.documents
+        let target = finalizer(
+            engines: { _, _, _ in fakeEngines() }, model: model,
+            glossary: { owner in
+                GlossarySources.assemble(
+                    base: Glossary(terms: ["Notetake"]), owner: owner,
+                    pastSpeakerNames: GlossarySources.pastSpeakerNames(in: documents))
+            })
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+        let fractions = FractionLog()
+
+        try await target.fuse(prefix: prefix) { fractions.add($0) }
+
+        let requests = await model.requests
+        XCTAssertTrue(requests.allSatisfy { $0.glossary.contains("私") && $0.glossary.contains("山田") && $0.glossary.contains("Notetake") })
+        XCTAssertEqual(fractions.all.first?.stage, .fusion)
+        XCTAssertEqual(fractions.all.last?.fraction, 1)
+    }
+
+    private final class FractionLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [FinalizeUpdate] = []
+        func add(_ value: FinalizeUpdate) { lock.withLock { items.append(value) } }
+        var all: [FinalizeUpdate] { lock.withLock { items } }
+    }
+
+    func testWithoutAModelStageTwoKeepsTheFirstStageSentencesAndRetriesWhenAModelAppears() async throws {
+        let prefix = try await record()
+        let noModel = finalizer(fakeEngines())
+        try await noModel.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+        _ = try await noModel.fuse(prefix: prefix, progress: noProgress)
+        XCTAssertTrue(try text(prefix, "final.md").contains("一つ目"))
+        let stable = await noModel.recovery(recordingPrefix: nil)
+        XCTAssertEqual(stable.actions, [], "modelが無いままなら、回復のたびに仕事を積み直さない")
+
+        let model = FakeFusionModel { FusionReply(text: $0.secondaries.first?.text ?? $0.primary.text, basis: .dictation) }
+        let withModel = finalizer(fakeEngines(), model: model)
+        let recovery = await withModel.recovery(recordingPrefix: nil)
+        XCTAssertEqual(recovery.actions, [.fuse(prefix: prefix)])
+        _ = try await withModel.fuse(prefix: prefix, progress: noProgress)
+        XCTAssertTrue(try text(prefix, "final.md").contains("ひとつめ"))
+    }
+
+    // MARK: - 生音声の保持
+
+    func testRawAudioIsPrunedOnlyAfterSevenDaysAndOnlyForFinalizedRecordings() async throws {
+        let finalizedPrefix = try await record(prefix: "2026-12-11_100000-iphone")
+        let unfinalizedPrefix = try await record(prefix: "2026-12-11_110000-iphone")
+        let base = Date()
+        let target = finalizer(fakeEngines(), now: { base })
+        try await target.finalize(prefix: finalizedPrefix, speakers: nil, progress: noProgress)
+
+        let sixDays = finalizer(fakeEngines(), now: { base.addingTimeInterval(6 * 86_400) })
+        let early = await sixDays.pruneRawAudio()
+        XCTAssertEqual(early, [])
+        XCTAssertTrue(StandaloneFinalizer.hasRawAudio(prefix: finalizedPrefix, captureRoot: captureRoot))
+
+        let eightDays = finalizer(fakeEngines(), now: { base.addingTimeInterval(8 * 86_400) })
+        let pruned = await eightDays.pruneRawAudio()
+
+        XCTAssertEqual(pruned, [finalizedPrefix], "一段目が済んで7日を過ぎた生音声だけを消す")
+        XCTAssertFalse(StandaloneFinalizer.hasRawAudio(prefix: finalizedPrefix, captureRoot: captureRoot))
+        XCTAssertTrue(StandaloneFinalizer.hasRawAudio(prefix: unfinalizedPrefix, captureRoot: captureRoot), "確定していない生音声は消さない")
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: CaptureSessionPaths.sessionInfoURL(sessionDirectory: captureRoot.appendingPathComponent(finalizedPrefix)).path),
+            "二段目が辿るsession.jsonは残す")
+        // 消した後も、二段目の続きは回復できる。確定し直しの入口は、生音声が無いので出さない
+        let recovery = await eightDays.recovery(recordingPrefix: nil)
+        XCTAssertTrue(recovery.actions.contains(.fuse(prefix: finalizedPrefix)))
+        XCTAssertFalse(recovery.actions.contains(.finalize(prefix: finalizedPrefix)))
+    }
+
+    func testARecordingWithAnImportPendingIsNotPrunedEvenWhenOld() async throws {
+        let prefix = try await record()
+        let captureDirectory = captureRoot.appendingPathComponent(prefix)
+        let output = try await FinalizeRunner.run(
+            sessionDirectory: captureDirectory, run: 1, speakers: nil, engines: fakeEngines(), progress: { _, _, _ in })
+        try JSONFile.write(output.result, to: CaptureSessionPaths.finalizeResultURL(sessionDirectory: captureDirectory))
+        let target = finalizer(fakeEngines(), now: { Date().addingTimeInterval(30 * 86_400) })
+
+        let pruned = await target.pruneRawAudio()
+
+        XCTAssertEqual(pruned, [], "取り込みの済んでいない結果がある間は、生音声を消さない")
+    }
+
+    // MARK: - 話者の名前付け
+
+    func testRenamingASpeakerRewritesTheSpeakersFileAndTheFinalMarkdown() async throws {
+        let prefix = try await record()
+        let target = finalizer(fakeEngines())
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+
+        try await target.renameSpeaker(prefix: prefix, id: "s1", name: "田中")
+
+        let speakers = try await target.speakers(prefix: prefix)
+        XCTAssertEqual(speakers?.speakers.first { $0.id == "s1" }?.name, "田中")
+        XCTAssertTrue(try text(prefix, "final.md").contains("田中"))
+    }
+
+    // MARK: - 進み具合
+
+    func testTheMeterAveragesEverySourceAndStageAndNeverGoesBack() {
+        var meter = FinalizeProgressMeter(sources: [.mic, .system])
+        XCTAssertEqual(meter.fraction, 0)
+        meter.update(source: .mic, stage: .transcribe, fraction: 1)
+        meter.update(source: .mic, stage: .diarize, fraction: 1)
+        XCTAssertEqual(meter.fraction, 0.5)
+        meter.update(source: .mic, stage: .transcribe, fraction: 0.2)
+        XCTAssertEqual(meter.fraction, 0.5, "巻き戻って報告されても表示は戻さない")
+        XCTAssertEqual(FinalizeProgressMeter(sources: []).fraction, 1)
+    }
+}

@@ -1,5 +1,6 @@
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 
 /// iPhone appの収録の置き場所と、収録の一覧。
 /// 読み物・記録は`Documents/<prefix>.*`（「ファイル」appから見える。Macと同じ形式）、
@@ -36,19 +37,24 @@ enum MobileRecordingStore {
         return SessionStore.prefix(for: date, timeZone: .current, mark: deviceMark)
     }
 
-    /// `Documents`の収録を新しい順に。生音声の有無は`capture/<prefix>/`で判断する
+    /// `Documents`の収録を新しい順に。生音声の有無は`capture/<prefix>/`の`*.pcm`で判断する
+    /// （一段目が済んで7日を過ぎると生音声は消え、人数を指定した確定し直しはできなくなる）
     static func entries(documents: URL = documentsDirectory(), captureRoot: URL = captureRoot()) -> [RecordingEntry] {
         RecordingCatalog.scan(outputDirectory: documents).map { entry in
             var entry = entry
-            entry.hasRawAudio = FileManager.default.fileExists(
-                atPath: captureRoot.appendingPathComponent(entry.prefix).path)
+            entry.hasRawAudio = StandaloneFinalizer.hasRawAudio(prefix: entry.prefix, captureRoot: captureRoot)
             return entry
         }
     }
 
-    /// 収録の`live.txt`。まだ無い（発話が無かった）収録は空文字
-    static func liveText(prefix: String, documents: URL = documentsDirectory()) -> String {
-        let url = documents.appendingPathComponent("\(prefix).live.txt")
-        return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+    /// 収録の読み物（`<prefix>.<suffix>`）。無ければnil
+    static func text(prefix: String, suffix: String, documents: URL = documentsDirectory()) -> String? {
+        try? String(contentsOf: documents.appendingPathComponent("\(prefix).\(suffix)"), encoding: .utf8)
+    }
+
+    /// 共有シートへ渡す、収録の読み物のファイル。無ければnil
+    static func fileURL(prefix: String, suffix: String, documents: URL = documentsDirectory()) -> URL? {
+        let url = documents.appendingPathComponent("\(prefix).\(suffix)")
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 }

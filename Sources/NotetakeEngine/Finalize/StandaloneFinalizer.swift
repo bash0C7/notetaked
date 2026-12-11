@@ -1,0 +1,380 @@
+import Foundation
+import NotetakeCore
+
+/// 収録後の確定（L3）の進み具合。`fraction`は段の中の割合（0...1）
+public struct FinalizeUpdate: Sendable, Equatable {
+    public enum Stage: String, Sendable {
+        /// 一段目: 2系統の一括認識と話者分離で、話者付きの`final.md`を書く
+        case recognition
+        /// 二段目: 発話ごとの合成で`final.md`を書き直す
+        case fusion
+    }
+
+    public var stage: Stage
+    public var fraction: Double
+    public var detail: String
+
+    public init(stage: Stage, fraction: Double, detail: String) {
+        self.stage = stage
+        self.fraction = fraction
+        self.detail = detail
+    }
+}
+
+public enum StandaloneFinalizerError: Error, CustomStringConvertible, Equatable {
+    case sessionInfoMissing(String)
+    case resultMissing(String)
+    case resultMismatch(expected: Int, actual: Int?)
+
+    public var description: String {
+        switch self {
+        case .sessionInfoMissing(let prefix): return "\(prefix)の生音声の記録（session.json）がありません"
+        case .resultMissing(let prefix): return "\(prefix)の一段目の結果（finalize.json）がありません"
+        case .resultMismatch(let expected, let actual):
+            return "確定処理の結果の回が合いません（期待 \(expected)、結果 \(actual.map(String.init) ?? "なし")）"
+        }
+    }
+}
+
+/// 生音声を残す期間。一段目が済んだ生音声は、すぐ消さずにこの日数を過ぎてから消す
+/// （消すまでの間は、人数を指定した確定し直しができる）
+public enum RawAudioRetention {
+    public static let days = 7
+}
+
+/// 1台の端末の中で、収録後の確定（L3の二段）を行う。Macの`notetaked serve`（子processの`finalize`と`FinalizeQueue`）に当たるものを、
+/// processを分けずに行う。順番待ちと前面を離れた時の継続は呼び出し側（iPhoneのapp）が持ち、ここは1件ずつの仕事と回復の判断だけを持つ。
+///
+/// 生音声は`<captureRoot>/<prefix>/`（`mic.pcm` / `mic.meta.jsonl` / `session.json`）、読み物と記録は`outputDirectory`に置く
+public actor StandaloneFinalizer {
+    public struct Configuration: Sendable {
+        /// 一段目の認識の継ぎ目を作る。通知（`notice`）は、縮退したことなど利用者に伝える文（発話の本文を含めない）
+        public typealias EnginesFactory =
+            @Sendable (
+                _ info: CaptureSessionInfo, _ glossary: Glossary, _ notice: @escaping @Sendable (String) -> Void
+            ) async throws -> FinalizeEngines
+
+        public var captureRoot: URL
+        public var outputDirectory: URL
+        public var engines: EnginesFactory
+        /// 二段目の合成のmodel。nilなら（Apple Intelligenceが無効）modelを呼ばず、全行を`.kept(.unavailable)`にする
+        public var fusionModel: @Sendable () -> FusionModel?
+        /// 合成へ渡す用語集。`owner`は収録のownerの名前
+        public var glossary: @Sendable (_ owner: String) -> Glossary
+        /// ライブの合成と二段目がmodelを同時に呼ばないための直列のgate（端末で1つ）
+        public var gate: FusionGate?
+        public var fusionTimeout: Duration
+        public var now: @Sendable () -> Date
+
+        public init(
+            captureRoot: URL, outputDirectory: URL, engines: @escaping EnginesFactory,
+            fusionModel: @escaping @Sendable () -> FusionModel?,
+            glossary: @escaping @Sendable (_ owner: String) -> Glossary, gate: FusionGate? = nil,
+            fusionTimeout: Duration = .seconds(10), now: @escaping @Sendable () -> Date = { Date() }
+        ) {
+            self.captureRoot = captureRoot
+            self.outputDirectory = outputDirectory
+            self.engines = engines
+            self.fusionModel = fusionModel
+            self.glossary = glossary
+            self.gate = gate
+            self.fusionTimeout = fusionTimeout
+            self.now = now
+        }
+    }
+
+    /// 起動時の回復の判断
+    public struct Recovery: Sendable, Equatable {
+        public var actions: [RecoveryAction]
+        /// 自動の再試行を使い切って、確定していない収録
+        public var gaveUp: [String]
+        /// 生音声ディレクトリを読めなかった理由
+        public var errors: [String]
+    }
+
+    private let configuration: Configuration
+    private let archive: SessionArchive
+
+    public init(configuration: Configuration, archive: SessionArchive = SessionArchive()) {
+        self.configuration = configuration
+        self.archive = archive
+    }
+
+    // MARK: - 一段目
+
+    /// 一段目の確定。2系統の一括認識と話者分離を行い、話者付きの`final.md`を書いて確定とする（合成はしない）。
+    /// 生音声は消さない（消すのは`pruneRawAudio`）。候補は`<prefix>.candidates.jsonl`に残り、二段目が続ける。
+    /// 自動の再試行の失敗は`finalize-attempts`に数える。取り消しと手動（`manual`）の失敗は数えない
+    /// - Parameter importOnly: `finalize.json`が既にあり、認識を行わず取り込みだけ行う（回復の`importResult`）
+    public func finalize(
+        prefix: String, speakers: Int?, manual: Bool = false, importOnly: Bool = false,
+        progress: @escaping @Sendable (FinalizeUpdate) -> Void
+    ) async throws {
+        let captureDirectory = directory(prefix)
+        do {
+            try await runFirstStage(
+                prefix: prefix, speakers: speakers, importOnly: importOnly, captureDirectory: captureDirectory,
+                progress: progress)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if !manual { noteFailure(captureDirectory: captureDirectory) }
+            throw error
+        }
+    }
+
+    private func runFirstStage(
+        prefix: String, speakers: Int?, importOnly: Bool, captureDirectory: URL,
+        progress: @escaping @Sendable (FinalizeUpdate) -> Void
+    ) async throws {
+        let info = try readInfo(prefix: prefix)
+        let output = configuration.outputDirectory
+        let records = try await archive.readRecords(prefix: prefix, in: output)
+        let resultURL = CaptureSessionPaths.finalizeResultURL(sessionDirectory: captureDirectory)
+        let run: Int
+        if importOnly {
+            guard let result = try JSONFile.read(FinalizeResult.self, from: resultURL) else {
+                throw StandaloneFinalizerError.resultMissing(prefix)
+            }
+            run = result.run
+        } else {
+            run = (FinalizedRuns.latestRun(in: records, device: info.device) ?? 0) + 1
+            let notices = NoticeCollector()
+            progress(FinalizeUpdate(stage: .recognition, fraction: 0, detail: "認識の準備中"))
+            defer { writeNotices(notices.all, captureDirectory: captureDirectory) }
+            let engines = try await configuration.engines(info, configuration.glossary(info.owner)) { notices.add($0) }
+            let meter = MeterBox(sources: Self.sources(in: captureDirectory))
+            let result = try await FinalizeRunner.run(
+                sessionDirectory: captureDirectory, run: run, speakers: speakers, engines: engines
+            ) { source, stage, fraction in
+                let total = meter.update(source: source, stage: stage, fraction: fraction)
+                progress(
+                    FinalizeUpdate(
+                        stage: .recognition, fraction: total,
+                        detail: "文字起こしと話者分離 \(Int((total * 100).rounded(.down)))%"))
+            }
+            // 候補を先に書く。先に`finalize.json`があると、取り込みの後に候補が無く、二段目が合成する行を持てない
+            try CandidatesFile.write(
+                result.candidates, to: SessionFiles.nextCandidatesURL(prefix: prefix, directory: output))
+            try JSONFile.write(result.result, to: resultURL)
+        }
+        guard let result = try JSONFile.read(FinalizeResult.self, from: resultURL), result.run == run else {
+            throw StandaloneFinalizerError.resultMismatch(
+                expected: run, actual: try JSONFile.read(FinalizeResult.self, from: resultURL)?.run)
+        }
+        // 取り込みより前に候補を置き換える。取り込みの後に落ちると、置き換えが誰にも再開されないため
+        try CandidatesFile.promote(
+            from: SessionFiles.nextCandidatesURL(prefix: prefix, directory: output),
+            to: SessionFiles.candidatesURL(prefix: prefix, directory: output))
+        var importInfo = info
+        importInfo.outputDirectory = output.path
+        _ = try await archive.importFinalize(
+            result: result, info: importInfo, prefix: prefix, receivedAt: Self.ms(configuration.now()))
+        FinalizeAttempts.clear(sessionDirectory: captureDirectory)
+        progress(FinalizeUpdate(stage: .recognition, fraction: 1, detail: "文字起こしと話者分離 100%"))
+    }
+
+    // MARK: - 二段目
+
+    /// 二段目の合成。`candidates.jsonl`の、結果が無い行（`.kept(.unavailable)`は、modelがあれば合成し直す）を直列に合成し、
+    /// L3の改訂を`timed.jsonl`へ足して`final.md`を書き直す。済んだ行は読み直すだけなので、落ちた後は続きから進む。
+    /// 仕事が残っていなければ何もせず0を返す。足した改訂の数を返す
+    @discardableResult
+    public func fuse(prefix: String, progress: @escaping @Sendable (FinalizeUpdate) -> Void) async throws -> Int {
+        let info = try readInfo(prefix: prefix)
+        let output = configuration.outputDirectory
+        let records = try await archive.readRecords(prefix: prefix, in: output)
+        let candidatesURL = SessionFiles.candidatesURL(prefix: prefix, directory: output)
+        let lines = try CandidatesFile.read(from: candidatesURL)
+        // modelが無い間は、`.kept(.unavailable)`の行を数えない（あるなら合成し直す）
+        let model = configuration.fusionModel()
+        let remaining = StageTwoPlan.remaining(records: records, lines: lines, retryUnavailable: model != nil)
+        guard !remaining.isEmpty else { return 0 }
+        let texts = StageTwoPlan.finalTexts(records: records)
+        progress(FinalizeUpdate(stage: .fusion, fraction: 0, detail: "合成 0%"))
+        let outcomes = try await StageTwoFusion.run(
+            candidatesURL: candidatesURL, model: model, glossary: configuration.glossary(info.owner),
+            only: Set(lines.map(\.utterance).filter { texts[$0] != nil }),
+            startTimes: StageTwoPlan.finalStarts(records: records), timeout: configuration.fusionTimeout,
+            gate: configuration.gate
+        ) { fraction in
+            progress(
+                FinalizeUpdate(stage: .fusion, fraction: fraction, detail: "合成 \(Int((fraction * 100).rounded(.down)))%"))
+        }
+        let revisions = remaining.compactMap { line in
+            outcomes[line.utterance]?.revisionRecord(
+                segment: line.utterance, l1Text: texts[line.utterance] ?? line.primary.text, layer: .L3)
+        }
+        try await archive.applyRevisions(revisions, prefix: prefix, in: output)
+        return revisions.count
+    }
+
+    // MARK: - 回復
+
+    /// 起動時の回復。確定していない生音声（一段目）、取り込みの済んでいない結果、二段目の途中の`candidates.jsonl`を、
+    /// Macと同じ`FinalizeRecovery`で判断する
+    /// - Parameter recordingPrefix: 収録中のprefix。収録中の生音声は確定しない
+    public func recovery(recordingPrefix: String?) -> Recovery {
+        let scan = FinalizeRecovery.scan(captureRoot: configuration.captureRoot, outputDirectory: configuration.outputDirectory)
+        let actions = FinalizeRecovery.actions(
+            facts: scan.facts, recordingPrefix: recordingPrefix, modelAvailable: configuration.fusionModel() != nil)
+        return Recovery(
+            actions: actions, gaveUp: FinalizeRecovery.gaveUp(facts: scan.facts, recordingPrefix: recordingPrefix),
+            errors: scan.errors)
+    }
+
+    /// 取り込みの済んでいる収録の、`final.md`と`speakers.json`を`timed.jsonl`に合わせて書き直す（回復の`render`）
+    public func repair(prefix: String) async throws {
+        let info = try readInfo(prefix: prefix)
+        _ = try await archive.repair(prefix: prefix, in: configuration.outputDirectory, device: info.device)
+    }
+
+    // MARK: - 生音声
+
+    /// 一段目が済んで`RawAudioRetention.days`日を過ぎた生音声（`*.pcm`と`*.meta.jsonl`）を消す。消した収録のprefixを返す。
+    /// 一段目が済んでいない（確定していない・取り込みの済んでいない結果がある）収録と、収録中の収録は消さない。
+    /// `session.json`は残す（二段目が端末とownerを辿るため）。消せなければlogへ出して残す
+    @discardableResult
+    public func pruneRawAudio(
+        recordingPrefix: String? = nil, log: @Sendable (String) -> Void = { _ in }
+    ) -> [String] {
+        let scan = FinalizeRecovery.scan(captureRoot: configuration.captureRoot, outputDirectory: configuration.outputDirectory)
+        let limit = TimeInterval(RawAudioRetention.days) * 86_400
+        var pruned: [String] = []
+        for fact in scan.facts where fact.prefix != recordingPrefix {
+            guard let finalized = fact.latestFinalizedRun, (fact.resultRun ?? 0) <= finalized else { continue }
+            let captureDirectory = directory(fact.prefix)
+            let rawFiles = Self.rawAudioFiles(in: captureDirectory)
+            guard !rawFiles.isEmpty else { continue }
+            let finishedAt =
+                Self.modified(CaptureSessionPaths.finalizeResultURL(sessionDirectory: captureDirectory))
+                ?? rawFiles.compactMap(Self.modified).max()
+            guard let finishedAt, configuration.now().timeIntervalSince(finishedAt) > limit else { continue }
+            var failed = false
+            for url in rawFiles + [CaptureSessionPaths.finalizeResultURL(sessionDirectory: captureDirectory)] {
+                do {
+                    try FileManager.default.removeItem(at: url)
+                } catch CocoaError.fileNoSuchFile {
+                    continue
+                } catch {
+                    failed = true
+                    log("\(fact.prefix): 生音声を消せません（\(url.lastPathComponent)）: \(error)")
+                }
+            }
+            if !failed { pruned.append(fact.prefix) }
+        }
+        return pruned
+    }
+
+    /// 生音声（`*.pcm`）が残っているか。人数を指定した確定し直しができるかの判断
+    public static func hasRawAudio(prefix: String, captureRoot: URL) -> Bool {
+        !rawPCMFiles(in: captureRoot.appendingPathComponent(prefix, isDirectory: true)).isEmpty
+    }
+
+    // MARK: - 話者
+
+    public func speakers(prefix: String) throws -> SpeakersFile? {
+        try SpeakersFile.read(from: SpeakersFile.url(prefix: prefix, directory: configuration.outputDirectory))
+    }
+
+    /// 話者に名前を付ける（空の名前は取り消し）。`timed.jsonl`・`speakers.json`・`final.md`を書き直す
+    @discardableResult
+    public func renameSpeaker(prefix: String, id: String, name: String) async throws -> FinalizedEvent {
+        let info = try readInfo(prefix: prefix)
+        return try await archive.renameSpeaker(
+            prefix: prefix, in: configuration.outputDirectory, device: info.device, id: id, name: name)
+    }
+
+    /// 一段目が縮退した理由など、利用者に伝える文。無ければ空
+    public func notices(prefix: String) -> [String] {
+        let text = (try? String(contentsOf: noticesURL(directory(prefix)), encoding: .utf8)) ?? ""
+        return text.split(separator: "\n").map(String.init)
+    }
+
+    // MARK: - 補助
+
+    private func directory(_ prefix: String) -> URL {
+        configuration.captureRoot.appendingPathComponent(prefix, isDirectory: true)
+    }
+
+    /// `session.json`。出力先は、書いた時の絶対pathでなく今の`outputDirectory`を使う（appのcontainerのpathが変わりうるため）
+    private func readInfo(prefix: String) throws -> CaptureSessionInfo {
+        guard
+            var info = try JSONFile.read(
+                CaptureSessionInfo.self, from: CaptureSessionPaths.sessionInfoURL(sessionDirectory: directory(prefix)))
+        else { throw StandaloneFinalizerError.sessionInfoMissing(prefix) }
+        info.outputDirectory = configuration.outputDirectory.path
+        return info
+    }
+
+    private func noteFailure(captureDirectory: URL) {
+        let failures = ((try? FinalizeAttempts.read(sessionDirectory: captureDirectory)) ?? 0) + 1
+        try? FinalizeAttempts.write(failures, sessionDirectory: captureDirectory)
+    }
+
+    private func noticesURL(_ captureDirectory: URL) -> URL {
+        captureDirectory.appendingPathComponent("finalize-notice.txt")
+    }
+
+    private func writeNotices(_ notices: [String], captureDirectory: URL) {
+        let url = noticesURL(captureDirectory)
+        guard !notices.isEmpty else {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        try? AtomicFile.write(Data((notices.joined(separator: "\n") + "\n").utf8), to: url)
+    }
+
+    private static func sources(in captureDirectory: URL) -> [Source] {
+        [Source.mic, .system].filter {
+            FileManager.default.fileExists(atPath: CaptureSessionPaths.pcmURL(sessionDirectory: captureDirectory, source: $0).path)
+        }
+    }
+
+    private static func rawPCMFiles(in captureDirectory: URL) -> [URL] {
+        [Source.mic, .system].map { CaptureSessionPaths.pcmURL(sessionDirectory: captureDirectory, source: $0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    private static func rawAudioFiles(in captureDirectory: URL) -> [URL] {
+        rawPCMFiles(in: captureDirectory)
+            + [Source.mic, .system].map { CaptureSessionPaths.metaURL(sessionDirectory: captureDirectory, source: $0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    private static func modified(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+
+    private static func ms(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000).rounded())
+    }
+}
+
+/// 一段目の通知（縮退の理由）を、並行に呼ばれるcallbackから集める
+private final class NoticeCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var notices: [String] = []
+
+    func add(_ notice: String) {
+        lock.withLock { if !notices.contains(notice) { notices.append(notice) } }
+    }
+
+    var all: [String] { lock.withLock { notices } }
+}
+
+private final class MeterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var meter: FinalizeProgressMeter
+
+    init(sources: [Source]) {
+        meter = FinalizeProgressMeter(sources: sources)
+    }
+
+    func update(source: Source, stage: FinalizeProgress.Stage, fraction: Double) -> Double {
+        lock.withLock {
+            meter.update(source: source, stage: stage, fraction: fraction)
+            return meter.fraction
+        }
+    }
+}
