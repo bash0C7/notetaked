@@ -221,16 +221,18 @@ final class DualLiveTranscriberTests: XCTestCase {
 
     /// 遅れた暫定結果を、時計を進めながら1件ずつ処理させる（処理の完了を出力で待つので、時計の読みが決まる）
     private func emitLaggingResults(
-        _ recognizer: ScriptedRecognizer?, rig: Rig, atMS times: [Int64], resultEndMS: Int64
+        _ recognizer: ScriptedRecognizer?, rig: Rig, atMS times: [Int64], resultEndMS: Int64,
+        file: StaticString = #filePath, line: UInt = #line
     ) async {
         for time in times {
             rig.clock.advance(toMS: time)
             await recognizer?.emit("遅れた結果\(time)", 0, resultEndMS, final: false)
             let target = "遅れた結果\(time)"
-            _ = await rig.collector.waitUntil { outputs in
+            let processed = await rig.collector.waitUntil { outputs in
                 outputs.contains { if case .volatile(let text) = $0 { text == target } else { false } }
                     || outputs.contains { if case .log = $0 { true } else { false } }
             }
+            XCTAssertTrue(processed, "\(target)が処理されないまま待ちが尽きた", file: file, line: line)
         }
     }
 

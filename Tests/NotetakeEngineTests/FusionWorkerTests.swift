@@ -48,14 +48,18 @@ actor FakeFusionModel: FusionModel {
 final class FusionWorkerTests: XCTestCase {
     private struct Boom: Error {}
 
-    private func candidate(_ text: String, engine: FusionCandidate.Engine = .speech) -> FusionCandidate {
-        FusionCandidate(engine: engine, text: text, startMS: 0, endMS: 3_000)
+    private func candidate(_ text: String, engine: FusionCandidate.Engine = .speech, startMS: Int64 = 0)
+        -> FusionCandidate
+    {
+        FusionCandidate(engine: engine, text: text, startMS: startMS, endMS: startMS + 3_000)
     }
 
-    private func request(_ text: String, secondary: String? = nil, glossary: [String] = []) -> FusionRequest {
+    private func request(_ text: String, secondary: String? = nil, glossary: [String] = [], startMS: Int64 = 0)
+        -> FusionRequest
+    {
         FusionRequest(
-            primary: candidate(text),
-            secondaries: secondary.map { [candidate($0, engine: .dictation)] } ?? [],
+            primary: candidate(text, startMS: startMS),
+            secondaries: secondary.map { [candidate($0, engine: .dictation, startMS: startMS)] } ?? [],
             context: ["呼び出し側の文脈（上書きされる）"], glossary: glossary)
     }
 
@@ -214,21 +218,51 @@ final class FusionWorkerTests: XCTestCase {
         XCTAssertEqual(contexts[6], ["発話2です", "発話3です。", "発話4です", "発話5です。", "発話6です。"])
     }
 
-    func testDroppedAndSkippedRequestsAlsoEnterContextAsPrimaryText() async {
+    func testDroppedRequestEntersContextAtItsChronologicalPosition() async {
         let model = FakeFusionModel.echo(gateOpen: false)
         let worker = FusionWorker(model: model, capacity: 1)
         let collected = collect(worker)
 
-        await worker.submit(id: UUID(), request: request("処理中の発話です"), priority: .mic)
+        await worker.submit(id: UUID(), request: request("処理中の発話です", startMS: 0), priority: .mic)
         await model.waitForCalls(1)
-        await worker.submit(id: UUID(), request: request("溢れる発話です"), priority: .mic)
-        await worker.submit(id: UUID(), request: request("残る発話です"), priority: .mic)
+        await worker.submit(id: UUID(), request: request("溢れる発話です", startMS: 4_000), priority: .mic)
+        await worker.submit(id: UUID(), request: request("残る発話です", startMS: 8_000), priority: .mic)
         await model.openGate()
         await worker.finish()
         _ = await collected.value
 
         let contexts = await model.requests.map(\.context)
-        XCTAssertEqual(contexts.last, ["溢れる発話です", "処理中の発話です"])
+        XCTAssertEqual(contexts.last, ["処理中の発話です", "溢れる発話です"], "到着順（溢れた方が先）でなく時系列")
+    }
+
+    func testContextIsOrderedByStartTimeEvenWhenAnEarlierUtteranceFinishesLater() async {
+        let model = FakeFusionModel.echo()
+        let worker = FusionWorker(model: model)
+        var results = worker.outcomes.makeAsyncIterator()
+
+        await worker.submit(id: UUID(), request: request("後の発話です", startMS: 10_000), priority: .mic)
+        _ = await results.next()
+        await worker.submit(id: UUID(), request: request("先の発話です", startMS: 2_000), priority: .watch)
+        _ = await results.next()
+        await worker.submit(id: UUID(), request: request("三つ目の発話です", startMS: 20_000), priority: .mic)
+        _ = await results.next()
+        await worker.finish()
+
+        let contexts = await model.requests.map(\.context)
+        XCTAssertEqual(contexts[2], ["先の発話です", "後の発話です"])
+    }
+
+    func testModelThatNeverRespondsTimesOutAndFinishReturns() async {
+        let model = FakeFusionModel.echo(gateOpen: false)
+        let worker = FusionWorker(model: model, timeout: .milliseconds(50))
+        let collected = collect(worker)
+
+        await worker.submit(id: UUID(), request: request("応答が無い発話です"), priority: .mic)
+        await worker.finish()
+
+        let outcomes = await collected.value
+        XCTAssertEqual(outcomes.map(\.outcome), [.kept(reason: .failed("timeout"))])
+        await model.openGate()
     }
 
     func testEmptyPrimaryIsNotAddedToContext() async {

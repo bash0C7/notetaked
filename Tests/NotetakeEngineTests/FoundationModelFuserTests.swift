@@ -44,6 +44,10 @@ final class FoundationModelFuserTests: XCTestCase {
         switch outcomes.first {
         case .fused(let text, _):
             XCTAssertFalse(text.isEmpty)
+            XCTAssertNil(
+                text.range(
+                    of: #"^\s*(候補|出力|回答|結果|Speech|Dictation|[AB])[A-Za-z]?\s*[:：]"#, options: .regularExpression),
+                "「候補A:」「A:」「出力:」などの前置きが先頭に付かない: \(text)")
             XCTAssertFalse(text.hasPrefix("候補"), "前置きが混ざらない: \(text)")
         case .kept(.rejected):
             break
