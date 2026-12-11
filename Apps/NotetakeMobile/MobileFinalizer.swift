@@ -42,6 +42,9 @@ final class MobileFinalizer {
     private var requesting: Set<String> = []
     private var queue: [Job] = []
     private var running: Job?
+    /// 収録が開いていて見送った仕事。閉じた後に`retryDeferred`が積み直す
+    private var deferred = DeferredJobs<Job>()
+    private let isRecordingOpen: @Sendable (String) async -> Bool
     private var worker: Task<Void, Never>?
     /// 前面を離れて継続が打ち切られた後、前面に戻るまで新しい仕事を始めない
     private var suspended = false
@@ -56,6 +59,7 @@ final class MobileFinalizer {
         let documents = MobileRecordingStore.documentsDirectory()
         self.documents = documents
         self.gate = gate
+        self.isRecordingOpen = isRecordingOpen
         engine = StandaloneFinalizer(
             configuration: .init(
                 captureRoot: MobileRecordingStore.captureRoot(), outputDirectory: documents,
@@ -110,7 +114,20 @@ final class MobileFinalizer {
 
     /// 収録の停止・区切りの後に呼ぶ。合成の残りを待ち終えた収録を、一段目から確定する
     func enqueue(prefix: String) {
+        deferred.discard(prefix: prefix)
         add(Job(prefix: prefix, kind: .full))
+    }
+
+    /// 収録が閉じた（マイクの停止・区切り、Watchの収録の終わり）後に呼ぶ。開いていて見送った仕事のうち、
+    /// もう開いていない収録のものを順番待ちへ積み直す（`enqueue`の仕事が見送られた場合の二重の守り）
+    func retryDeferred() {
+        let prefixes = deferred.prefixes
+        guard !prefixes.isEmpty else { return }
+        Task { @MainActor [self] in
+            var open: Set<String> = []
+            for prefix in prefixes where await isRecordingOpen(prefix) { open.insert(prefix) }
+            for job in deferred.release(isOpen: { open.contains($0) }) { add(job) }
+        }
     }
 
     /// 人数を指定した（nilなら指定しない）確定し直し。生音声が残っている収録でだけ行う。
@@ -188,6 +205,7 @@ final class MobileFinalizer {
     /// 前面に戻った時。継続が打ち切られて止まっていた仕事を続きから再開する。
     /// 動いている仕事に継続の要求がまだ無ければ付ける（停止直後や起動時の回復は、前面になる前に始まりうるため）
     func didBecomeActive() {
+        retryDeferred()
         if suspended {
             suspended = false
             startWorkerIfNeeded()
@@ -224,7 +242,7 @@ final class MobileFinalizer {
             case .completed: break
             case .failed: hadFailure = true
             case .interrupted(let resume): queue.insert(resume, at: 0)
-            case .skipped: break
+            case .skipped(let held): deferred.hold(held, prefix: held.prefix)
             }
             revision += 1
         }
@@ -238,7 +256,7 @@ final class MobileFinalizer {
         /// 継続が打ち切られた。順番待ちの先頭へ戻す仕事（一段目が済んでいれば二段目だけ）
         case interrupted(Job)
         /// 収録がまだ開いていて確定を見送った。閉じた時に通常の経路で順番待ちへ入る
-        case skipped
+        case skipped(Job)
     }
 
     /// 一段目の割合の上限。二段目が残っているかは一段目が済むまで分からないので、全体の6割を一段目に割り当てる
@@ -270,7 +288,7 @@ final class MobileFinalizer {
             Diag.log("finalize: \(prefix): 収録が開いているため見送ります（閉じた時に確定します）")
             states[prefix] = nil
             progress[prefix] = nil
-            return .skipped
+            return .skipped(job)
         } catch where CancellationJudge.isCancellation(error) {
             states[prefix] = FinalizeStateEvent(prefix: prefix, phase: .waiting)
             messages[prefix] = "確定を中断しました。アプリを開くと続きから行います"

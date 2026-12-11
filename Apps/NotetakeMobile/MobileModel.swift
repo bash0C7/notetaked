@@ -76,6 +76,9 @@ final class MobileModel {
     let finalizer: MobileFinalizer
     /// 直前に使った収録のprefix。同じ秒に開始と区切りが重なってもprefixが衝突しないよう、開始時刻をずらすのに使う
     private var lastPrefix: String?
+    /// 開いているマイクの収録。開く前に入れ、閉じて合成の残りを待ち終えた時に外す。
+    /// `lastPrefix`は次の収録の準備中に先に替わるので、開いているかの判断には使わない
+    private var openMicRecordings = OpenRecordingBook()
     /// 収録中の認識の系統。収録の始めに、Dの資材を用意できたかで決める
     private var liveMode = DualLiveTranscriber.Mode.dual
     private var recordingStartedAtMS: Int64?
@@ -144,7 +147,7 @@ final class MobileModel {
     @MainActor
     private static func isRecordingOpen(prefix: String, in box: WeakBox<MobileModel>) async -> Bool {
         guard let model = box.value else { return false }
-        if (model.isRecording || model.isMicBusy), model.lastPrefix == prefix { return true }
+        if model.openMicRecordings.contains(prefix) { return true }
         return await model.watchIngest?.openPrefixes().contains(prefix) ?? false
     }
 
@@ -315,6 +318,7 @@ final class MobileModel {
             await pipeline?.settled()
             self.refreshRecordings()
             self.finalizer.enqueue(prefix: prefix)
+            self.finalizer.retryDeferred()
         }
     }
 
@@ -559,6 +563,7 @@ final class MobileModel {
         let previous = lifecycleTask
         lifecycleTask = Task {
             await previous?.value
+            var startingPrefix: String?
             do {
                 let preparation = try await self.livePipeline.prepare(locale: Self.locale)
                 self.liveMode = preparation.mode
@@ -570,6 +575,7 @@ final class MobileModel {
                 self.levelHistory = LevelHistory()
                 self.lastTextAtMS = nil
                 let prefix = self.nextPrefix()
+                startingPrefix = prefix
                 let started = try await self.recorder.start(
                     mixWithOthers: self.watchListener?.isPlaying ?? false,
                     makePipeline: { input, direction in
@@ -589,6 +595,7 @@ final class MobileModel {
                     self.settleInBackground(started)
                 }
             } catch {
+                if let startingPrefix { self.openMicRecordings.closed(startingPrefix) }
                 self.isRecording = false
                 self.levelHistory = LevelHistory()
                 self.recordingStartedAtMS = nil
@@ -626,7 +633,9 @@ final class MobileModel {
             await pipeline.settled()
             self.refreshRecordings()
             // ライブの合成が済んでから確定する（閉じた収録の`timed.jsonl`への書き込みが、確定の取り込みと重ならないように）
+            self.openMicRecordings.closed(pipeline.prefix)
             self.finalizer.enqueue(prefix: pipeline.prefix)
+            self.finalizer.retryDeferred()
         }
     }
 
@@ -637,14 +646,17 @@ final class MobileModel {
         lifecycleTask = Task {
             await previous?.value
             guard self.isRecording else { return }
+            var rotatingPrefix: String?
             do {
                 let prefix = self.nextPrefix()
+                rotatingPrefix = prefix
                 let result = try await self.recorder.rotate { input, direction in
                     try await self.openPipeline(prefix: prefix, input: input, direction: direction)
                 }
                 self.refreshRecordings()
                 self.settleInBackground(result.closed)
             } catch {
+                if let rotatingPrefix { self.openMicRecordings.closed(rotatingPrefix) }
                 self.lastError = "収録の区切りに失敗しました: \(error.localizedDescription)"
             }
         }
@@ -661,9 +673,18 @@ final class MobileModel {
     private func openPipeline(
         prefix: String, input: InputDevice, direction: @escaping @Sendable (Int64, Int64) async -> Direction?
     ) async throws -> LiveSessionPipeline {
-        let pipeline = try await livePipeline.open(
-            prefix: prefix, source: .mic, owner: settings.ownerName, deviceID: settings.deviceID,
-            deviceName: settings.deviceName, input: input, locale: Self.locale, mode: liveMode, direction: direction)
+        // 開く途中の`session.json`の書き込みも、開いている収録として見せる
+        openMicRecordings.opened(prefix)
+        let pipeline: LiveSessionPipeline
+        do {
+            pipeline = try await livePipeline.open(
+                prefix: prefix, source: .mic, owner: settings.ownerName, deviceID: settings.deviceID,
+                deviceName: settings.deviceName, input: input, locale: Self.locale, mode: liveMode,
+                direction: direction)
+        } catch {
+            openMicRecordings.closed(prefix)
+            throw error
+        }
         display.begin(prefix: prefix)
         let events = pipeline.events
         let box = WeakBox(self)
