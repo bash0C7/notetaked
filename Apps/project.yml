@@ -66,6 +66,8 @@ targets:
     dependencies:
       - package: NotetakeCore
         product: NotetakeCore
+      - package: NotetakeCore
+        product: NotetakeEngine
       - target: NotetakeWatch
     info:
       path: NotetakeMobile/Info.plist
@@ -80,6 +82,18 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.bash0c7.notetake.ios
         TARGETED_DEVICE_FAMILY: "1"
+  # package全体のschemeはmacOS専用のnotetakedを巻き込んでiOS向けに落ちるため、iOSでのEngineのtestはここで受ける。
+  NotetakeEngineTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [../Tests/NotetakeEngineTests]
+    dependencies:
+      - package: NotetakeCore
+        product: NotetakeEngine
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.bash0c7.notetake.enginetests
   NotetakeWatch:
     type: application
     platform: watchOS
