@@ -4,7 +4,7 @@ import Foundation
 public enum FabricationGuard {
     private static let gramLength = 3
 
-    /// 出力の3文字n-gramが全て、候補（各textとalternatives）のどれか1つに含まれればtrue。
+    /// 出力が、候補（各textとalternatives）の部分文字列の並びで覆えればtrue（別の候補への切り替えは4文字以上重ねる）。
     /// 用語集の語はこの規則の根拠に使わない（候補に音の無い語だけで出力が埋まる作りすぎを通さないため）。
     /// 通らなくても、どれか1つの候補との文字単位の差分が「用語集の語への置き換え」だけなら通す
     /// （固有名詞の聞き違いを直すため）。用語集の語を無関係な場所に差し込む作りすぎは、
@@ -26,7 +26,7 @@ public enum FabricationGuard {
 
         let floorBase = lengthFloorBase(candidates)
         let keepsEnoughContent = normalizedOutput.count * 100 >= floorBase * minOutputPercent
-        if keepsEnoughContent, coveredByNgrams(normalizedOutput, sources: candidateTexts) { return true }
+        if keepsEnoughContent, coveredBySplices(normalizedOutput, sources: candidateTexts) { return true }
 
         let glossaryTerms = glossary.map(normalize).filter { !$0.isEmpty }
         guard !glossaryTerms.isEmpty else { return false }
@@ -48,15 +48,53 @@ public enum FabricationGuard {
         return candidates.map { normalize($0.text).count }.filter { $0 > 0 }.min() ?? 0
     }
 
-    private static func coveredByNgrams(_ normalizedOutput: String, sources: [String]) -> Bool {
-        let characters = Array(normalizedOutput)
-        guard characters.count >= gramLength else {
+    // 隣り合う部分が同じ候補文字列から来る時・別の候補文字列から来る時の、出力上の重なりの下限。
+    // 同じ候補なら3文字の窓が連なる程度（2）、別の候補なら両方に共通する4文字以上の区間で切り替える。
+    private static let minOverlapSameSource = 2
+    private static let minOverlapOtherSource = 4
+
+    /// 出力を、候補文字列の部分文字列の並びで覆えるか。別の候補へ切り替える所は4文字以上重ねる
+    /// （3-gramを候補ごとに見るだけだと、同じ長さの肯定と否定の候補が別々のn-gramから継げてしまうため）。
+    private static func coveredBySplices(_ normalizedOutput: String, sources: [String]) -> Bool {
+        let output = Array(normalizedOutput)
+        guard output.count >= gramLength else {
             return sources.contains { $0.contains(normalizedOutput) }
         }
-        return (0...(characters.count - gramLength)).allSatisfy { start in
-            let gram = String(characters[start..<(start + gramLength)])
-            return sources.contains { $0.contains(gram) }
+        let distinct = Array(Set(sources)).map { Array($0) }
+        let longest = distinct.map { longestMatchLengths(of: output, in: $0) }
+        // 開始位置の昇順に見て、候補ごとに「そこまで覆えた最も遠い終わり」だけ持つ（遠いほど次へ継ぎやすい）。
+        var reach = [Int](repeating: -1, count: distinct.count)
+        for start in 0..<output.count {
+            var updates: [(source: Int, end: Int)] = []
+            for source in distinct.indices {
+                let length = longest[source][start]
+                guard length > 0 else { continue }
+                let end = start + length
+                let connected = start == 0 || reach.indices.contains { previous in
+                    let overlap = min(reach[previous], end) - start
+                    let needed = previous == source ? minOverlapSameSource : minOverlapOtherSource
+                    return reach[previous] >= 0 && overlap >= needed
+                }
+                if connected, end > reach[source] { updates.append((source, end)) }
+            }
+            for update in updates { reach[update.source] = max(reach[update.source], update.end) }
         }
+        return reach.contains(output.count)
+    }
+
+    /// 出力の各位置から始まる、sourceの部分文字列になる最長の長さ。
+    private static func longestMatchLengths(of output: [Character], in source: [Character]) -> [Int] {
+        let width = source.count + 1
+        var table = [UInt16](repeating: 0, count: (output.count + 1) * width)
+        var longest = [Int](repeating: 0, count: output.count)
+        for i in stride(from: output.count - 1, through: 0, by: -1) {
+            for j in stride(from: source.count - 1, through: 0, by: -1) where output[i] == source[j] {
+                let length = table[(i + 1) * width + j + 1] + 1
+                table[i * width + j] = length
+                longest[i] = max(longest[i], Int(length))
+            }
+        }
+        return longest
     }
 
     // 符号つきの数字列。記号を消す正規化の前に取り出す（`-5`と`5`を別物として扱うため）。

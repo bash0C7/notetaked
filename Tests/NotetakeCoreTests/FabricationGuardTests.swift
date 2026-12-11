@@ -177,3 +177,20 @@ private func candidate(_ text: String, alternatives: [String] = []) -> FusionCan
     #expect(!FabricationGuard.accepts(
         output: "notetakedです", candidates: [candidate("のーとていくどです")], glossary: ["notetaked"]))
 }
+
+@Test func guardRejectsSameLengthSpliceThatFlipsAffirmationAndNegation() {
+    let s = FusionCandidate(engine: .speech, text: "彼は賛成しました", startMS: 0, endMS: 1_000)
+    let d = FusionCandidate(engine: .dictation, text: "彼は反対しません", startMS: 0, endMS: 1_000)
+    #expect(!FabricationGuard.accepts(output: "彼は賛成しません", candidates: [s, d], glossary: []))
+    #expect(!FabricationGuard.accepts(output: "彼は反対しました", candidates: [s, d], glossary: []))
+    #expect(FabricationGuard.accepts(output: "彼は賛成しました", candidates: [s, d], glossary: []))
+}
+
+@Test func guardAcceptsMixOfCandidatesSwitchingInsideACommonRun() {
+    let s = FusionCandidate(
+        engine: .speech, text: "今日は新しい機能を追加しましたあすリリース", startMS: 0, endMS: 1_000)
+    let d = FusionCandidate(
+        engine: .dictation, text: "きょうは新しい機能を追加しました明日リリース", startMS: 0, endMS: 1_000)
+    #expect(FabricationGuard.accepts(
+        output: "今日は新しい機能を追加しました明日リリース", candidates: [s, d], glossary: []))
+}
