@@ -1,0 +1,75 @@
+import Foundation
+
+/// Sの確定（primary）にDの結果（secondary）を時刻で組にする。
+/// 時計は呼び出し側が渡す単調なms。壁時計に依存しないのでテストで進められる。
+public struct CandidateAligner: Sendable {
+    public typealias Due = (id: UUID, primary: FusionCandidate, secondaries: [FusionCandidate])
+
+    private struct Pending {
+        var id: UUID
+        var primary: FusionCandidate
+        var arrivedMS: Int64
+        var secondaries: [FusionCandidate] = []
+    }
+
+    private struct Arrived {
+        var candidate: FusionCandidate
+        var arrivedMS: Int64
+    }
+
+    private let primaryWaitMS: Int64
+    private let orphanTTLMS: Int64
+    private var pending: [Pending] = []
+    // primaryが出た後・来る前のDの確定も、重なるL1が来れば使うため、TTLの間は割り当て済みでも残す。
+    private var finals: [Arrived] = []
+    private var volatile: FusionCandidate?
+
+    public init(primaryWaitMS: Int64 = 4_000, orphanTTLMS: Int64 = 10_000) {
+        self.primaryWaitMS = primaryWaitMS
+        self.orphanTTLMS = orphanTTLMS
+    }
+
+    public mutating func addPrimary(_ c: FusionCandidate, id: UUID, nowMS: Int64) {
+        dropExpiredFinals(nowMS: nowMS)
+        var entry = Pending(id: id, primary: c, arrivedMS: nowMS)
+        entry.secondaries = finals.map(\.candidate).filter { $0.overlaps(c) }
+        pending.append(entry)
+    }
+
+    public mutating func addSecondary(_ c: FusionCandidate, nowMS: Int64) {
+        dropExpiredFinals(nowMS: nowMS)
+        finals.append(Arrived(candidate: c, arrivedMS: nowMS))
+        for index in pending.indices where pending[index].primary.overlaps(c) {
+            pending[index].secondaries.append(c)
+        }
+        if let current = volatile, current.overlaps(c) {
+            volatile = nil
+        }
+    }
+
+    public mutating func updateSecondaryVolatile(_ c: FusionCandidate) {
+        volatile = c
+    }
+
+    public mutating func due(nowMS: Int64) -> [Due] {
+        dropExpiredFinals(nowMS: nowMS)
+        var ready: [Due] = []
+        var waiting: [Pending] = []
+        for entry in pending {
+            if !entry.secondaries.isEmpty {
+                ready.append((entry.id, entry.primary, entry.secondaries.sorted { $0.startMS < $1.startMS }))
+            } else if nowMS - entry.arrivedMS >= primaryWaitMS {
+                let fallback = volatile.flatMap { $0.overlaps(entry.primary) ? [$0] : nil } ?? []
+                ready.append((entry.id, entry.primary, fallback))
+            } else {
+                waiting.append(entry)
+            }
+        }
+        pending = waiting
+        return ready
+    }
+
+    private mutating func dropExpiredFinals(nowMS: Int64) {
+        finals.removeAll { nowMS - $0.arrivedMS >= orphanTTLMS }
+    }
+}

@@ -1,0 +1,128 @@
+import Foundation
+import Testing
+@testable import NotetakeCore
+
+private func speech(_ text: String, _ start: Int64, _ end: Int64) -> FusionCandidate {
+    FusionCandidate(engine: .speech, text: text, startMS: start, endMS: end)
+}
+
+private func dictation(_ text: String, _ start: Int64, _ end: Int64) -> FusionCandidate {
+    FusionCandidate(engine: .dictation, text: text, startMS: start, endMS: end)
+}
+
+@Test func alignerEmitsPrimaryImmediatelyWhenOverlappingFinalArrives() {
+    var aligner = CandidateAligner()
+    let id = UUID()
+    aligner.addPrimary(speech("今日は晴れです", 0, 3_000), id: id, nowMS: 1_000)
+    #expect(aligner.due(nowMS: 1_100).isEmpty)
+
+    aligner.addSecondary(dictation("今日は晴れです", 100, 2_900), nowMS: 2_000)
+    let due = aligner.due(nowMS: 2_000)
+
+    #expect(due.map(\.id) == [id])
+    #expect(due[0].secondaries.map(\.text) == ["今日は晴れです"])
+}
+
+@Test func alignerWaitsPrimaryWaitFromArrivalThenUsesLatestOverlappingVolatile() {
+    var aligner = CandidateAligner()
+    let id = UUID()
+    aligner.addPrimary(speech("今日は", 0, 3_000), id: id, nowMS: 1_000)
+    aligner.updateSecondaryVolatile(dictation("きょうは", 0, 2_800))
+
+    #expect(aligner.due(nowMS: 4_999).isEmpty)
+    let due = aligner.due(nowMS: 5_000)
+
+    #expect(due.map(\.id) == [id])
+    #expect(due[0].secondaries.map(\.text) == ["きょうは"])
+}
+
+@Test func alignerEmitsEmptySecondariesWhenNoFinalNorOverlappingVolatile() {
+    var aligner = CandidateAligner()
+    let id = UUID()
+    aligner.addPrimary(speech("今日は", 0, 3_000), id: id, nowMS: 0)
+    aligner.updateSecondaryVolatile(dictation("別の発話", 5_000, 6_000))
+
+    let due = aligner.due(nowMS: 4_000)
+
+    #expect(due.map(\.id) == [id])
+    #expect(due[0].secondaries.isEmpty)
+}
+
+@Test func alignerAssignsSecondaryThatArrivedBeforePrimary() {
+    var aligner = CandidateAligner()
+    let id = UUID()
+    aligner.addSecondary(dictation("今日は晴れです", 100, 2_900), nowMS: 1_000)
+    aligner.addPrimary(speech("今日は晴れです", 0, 3_000), id: id, nowMS: 2_000)
+
+    let due = aligner.due(nowMS: 2_000)
+
+    #expect(due.map(\.id) == [id])
+    #expect(due[0].secondaries.map(\.text) == ["今日は晴れです"])
+}
+
+@Test func alignerDropsUnassignedSecondaryAfterOrphanTTL() {
+    var aligner = CandidateAligner()
+    aligner.addSecondary(dictation("誰にも重ならない", 0, 1_000), nowMS: 0)
+    let id = UUID()
+    aligner.addPrimary(speech("遅れて来た", 0, 1_000), id: id, nowMS: 10_000)
+
+    let due = aligner.due(nowMS: 14_000)
+
+    #expect(due[0].secondaries.isEmpty)
+}
+
+@Test func alignerKeepsUnassignedSecondaryJustBeforeOrphanTTL() {
+    var aligner = CandidateAligner()
+    aligner.addSecondary(dictation("まだ使える", 0, 1_000), nowMS: 0)
+    let id = UUID()
+    aligner.addPrimary(speech("遅れて来た", 0, 1_000), id: id, nowMS: 9_999)
+
+    #expect(aligner.due(nowMS: 9_999)[0].secondaries.map(\.text) == ["まだ使える"])
+}
+
+@Test func alignerDropsSecondaryArrivingAfterPrimaryWasEmittedWhenNothingElseOverlaps() {
+    var aligner = CandidateAligner()
+    let first = UUID()
+    aligner.addPrimary(speech("一つ目", 0, 1_000), id: first, nowMS: 0)
+    #expect(aligner.due(nowMS: 4_000).map(\.id) == [first])
+
+    aligner.addSecondary(dictation("一つ目", 0, 1_000), nowMS: 5_000)
+    let second = UUID()
+    aligner.addPrimary(speech("次", 20_000, 21_000), id: second, nowMS: 20_000)
+
+    #expect(aligner.due(nowMS: 24_000)[0].secondaries.isEmpty)
+}
+
+@Test func alignerAssignsOneSecondaryToEveryOverlappingPrimary() {
+    var aligner = CandidateAligner()
+    let a = UUID()
+    let b = UUID()
+    aligner.addPrimary(speech("前半", 0, 2_000), id: a, nowMS: 1_000)
+    aligner.addPrimary(speech("後半", 2_000, 4_000), id: b, nowMS: 1_500)
+    aligner.addSecondary(dictation("前半後半", 0, 4_000), nowMS: 2_000)
+
+    let due = aligner.due(nowMS: 2_000)
+
+    #expect(due.map(\.id) == [a, b])
+    #expect(due.allSatisfy { $0.secondaries.map(\.text) == ["前半後半"] })
+}
+
+@Test func alignerTreatsTouchingIntervalsAsNotOverlapping() {
+    var aligner = CandidateAligner()
+    let id = UUID()
+    aligner.addPrimary(speech("前", 0, 1_000), id: id, nowMS: 0)
+    aligner.addSecondary(dictation("後", 1_000, 2_000), nowMS: 500)
+
+    #expect(aligner.due(nowMS: 500).isEmpty)
+}
+
+@Test func alignerEmitsEachPrimaryExactlyOnce() {
+    var aligner = CandidateAligner()
+    let id = UUID()
+    aligner.addPrimary(speech("一度だけ", 0, 3_000), id: id, nowMS: 0)
+    aligner.addSecondary(dictation("一度だけ", 0, 3_000), nowMS: 1_000)
+
+    #expect(aligner.due(nowMS: 1_000).map(\.id) == [id])
+    #expect(aligner.due(nowMS: 1_001).isEmpty)
+    #expect(aligner.due(nowMS: 9_000).isEmpty)
+}
