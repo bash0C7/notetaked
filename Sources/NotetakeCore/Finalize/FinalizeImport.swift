@@ -91,7 +91,7 @@ public enum FinalizeImport {
                         owner: OwnerLabel.label(for: source, configuredOwner: info.owner), platform: .mac,
                         source: source, input: utterance.input, start: utterance.start, end: utterance.end,
                         text: utterance.text, confidence: utterance.confidence, levelDBFS: utterance.levelDBFS,
-                        speaker: tag, clockOffsetMS: 0, receivedAt: receivedAt, pass: .final, run: result.run)))
+                        speaker: tag, clockOffsetMS: 0, receivedAt: receivedAt, pass: .final, run: result.run, layer: .L3)))
         }
         for speaker in speakers {
             guard let name = speaker.name else { continue }

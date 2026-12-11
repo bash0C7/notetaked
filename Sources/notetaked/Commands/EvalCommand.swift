@@ -8,20 +8,26 @@ import NotetakeEngine
 import Speech
 #endif
 
-/// 層ごとの文字誤り率（CER）と最初の文字が出るまでの時間を、同じ音声で測る。
+/// 層（L0暫定 / L1確定 / L2合成 / L3収録後の確定）ごとの文字誤り率（CER）と、結果が届くまでの時間を、同じ音声で測る。
 /// 改修の前後で同じコマンドを回して値を比べるための物差し
 struct Eval: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "eval",
         abstract: "Measure character error rate and time to first text per layer",
         discussion: """
-            出力は1fixtureにつき `live-L1` と `batch-L3` の2行。
+            出力は1fixtureにつき `live-L1` `live-L2` `batch-L3-stage1` `batch-L3` の4行。
             タブ区切りで `<fixture>\\t<layer>\\t<cer>\\t<firstTextMS>\\t<finalLagMS>`。
-            liveは音声を実時間の速さで流し、終わった後も実時間で無音を流し続けて結果を待つ（上限は音声長+15秒）。待ち終えた時点までの結果だけを数える。
-            firstTextMSは、fixtureの先頭を流し始めてから、最初の暫定結果が届くまでの壁時計のms。
+            liveは音声を実時間の速さで流し、終わった後も実時間で無音を流し続けて結果を待つ（上限は音声長+15秒。合成の結果が残る間は最大45秒延ばす）。待ち終えた時点までの結果だけを数える。
+            `live-L1`: Sの確定（isFinal）をつないだ文のCER。
+            firstTextMSは、fixtureの先頭を流し始めてから、最初の（空でない）結果、つまりL0（暫定）が届くまでの壁時計のms。
             音声の最初の発話開始からではない。
-            finalLagMSは、音声の終わりから、最後の確定結果が届くまでのms。音声の終わりより前に届いていれば負。確定が無ければ `-`。
+            finalLagMSは、音声の終わりから、最後の確定結果（L1）が届くまでのms。音声の終わりより前に届いていれば負。確定が無ければ `-`。
+            `live-L2`: ライブの合成の結果（合成できなかった発話はL1の文）をつないだ文のCER。
+            firstTextMS / finalLagMSは、合成の最初 / 最後の結果が届くまでのms（それぞれ流し始め / 音声の終わりから）。
+            `batch-L3-stage1`: 収録後の2系統の一括認識（合成なし）の文のCER。
+            `batch-L3`: そこへ二段目の合成をした文のCER。
             batchの2列は `-`。
+            合成は端末上のFoundation Models。使えなければ（Apple Intelligenceが無効）合成せず、L2 / L3はL1相当になる。
 
             WAVの隣に正解の話者区間`<name>.rttm`があれば、話者分離の`diarize:<設定>`の行を足す。
             タブ区切りで`<fixture>\\t<layer>\\t<der>\\t<推定話者数>/<正解話者数>\\t<実時間の何倍か>`。
@@ -39,6 +45,9 @@ struct Eval: AsyncParsableCommand {
 
     @Option(help: "BCP-47 locale to transcribe with")
     var locale: String = "ja-JP"
+
+    @Option(help: "Glossary JSON passed to the fusion model (terms / speakerNames). Defaults to none")
+    var glossary: String?
 
     @Flag(help: "Print a JSON array instead of tab separated lines")
     var json = false
@@ -122,6 +131,13 @@ struct Eval: AsyncParsableCommand {
     private func measure(_ files: [String]) async throws -> [EvalRow] {
         let selectedLocale = Locale(identifier: locale)
         try await Transcriber.ensureAssets(locale: selectedLocale)
+        try await Transcriber.ensureDictationAssets(locale: selectedLocale)
+        let glossaryTerms = try glossary.map { try Glossary.load(from: URL(fileURLWithPath: $0)) } ?? Glossary()
+        let model = FoundationModelFuser.makeIfAvailable()
+        if model == nil {
+            FileHandle.standardError.write(
+                Data("eval: 合成のmodelが使えないため、L2 / L3は合成なし（\(FoundationModelFuser.unavailabilityReason() ?? "理由不明")）\n".utf8))
+        }
         var rows: [EvalRow] = []
         for path in files {
             let url = URL(fileURLWithPath: path)
@@ -130,18 +146,30 @@ struct Eval: AsyncParsableCommand {
                 contentsOfFile: url.deletingPathExtension().path + referenceSuffix, encoding: .utf8)
             let samples = try EvalAudio.loadSamples(url: url)
             FileHandle.standardError.write(Data("eval: \(name) live\n".utf8))
-            let live = try await EvalAudio.runLive(samples: samples, locale: selectedLocale)
+            let live = try await EvalAudio.runLive(
+                samples: samples, locale: selectedLocale, glossary: glossaryTerms, model: model)
             rows.append(
                 EvalRow(
                     fixture: name, layer: "live-L1",
-                    cer: CharacterErrorRate.compute(reference: reference, hypothesis: live.text),
+                    cer: CharacterErrorRate.compute(reference: reference, hypothesis: live.l1Text),
                     firstTextMS: live.firstTextMS, finalLagMS: live.finalLagMS))
+            rows.append(
+                EvalRow(
+                    fixture: name, layer: "live-L2",
+                    cer: CharacterErrorRate.compute(reference: reference, hypothesis: live.l2Text),
+                    firstTextMS: live.firstFusedMS, finalLagMS: live.fusedLagMS))
             FileHandle.standardError.write(Data("eval: \(name) batch\n".utf8))
-            let batchText = try await EvalAudio.runBatch(samples: samples, locale: selectedLocale)
+            let batch = try await EvalAudio.runBatch(
+                samples: samples, locale: selectedLocale, glossary: glossaryTerms, model: model)
+            rows.append(
+                EvalRow(
+                    fixture: name, layer: "batch-L3-stage1",
+                    cer: CharacterErrorRate.compute(reference: reference, hypothesis: batch.stageOneText),
+                    firstTextMS: nil, finalLagMS: nil))
             rows.append(
                 EvalRow(
                     fixture: name, layer: "batch-L3",
-                    cer: CharacterErrorRate.compute(reference: reference, hypothesis: batchText),
+                    cer: CharacterErrorRate.compute(reference: reference, hypothesis: batch.stageTwoText),
                     firstTextMS: nil, finalLagMS: nil))
         }
         return rows
@@ -229,9 +257,15 @@ enum EvalAudio {
     }
 
     struct LiveResult {
-        var text: String
+        /// Sの確定（L1）をつないだ文
+        var l1Text: String
+        /// 合成（L2）の文。合成できなかった発話はL1の文
+        var l2Text: String
+        /// 最初の結果（L0。暫定か確定の早い方）が届くまで
         var firstTextMS: Int?
         var finalLagMS: Int?
+        var firstFusedMS: Int?
+        var fusedLagMS: Int?
     }
 
     /// 音声を流している間にcollectorとfeederが共有する、結果の到着の記録
@@ -240,16 +274,38 @@ enum EvalAudio {
         private var firstText: ContinuousClock.Instant?
         private var lastPiece: ContinuousClock.Instant?
         private var lastFinal: ContinuousClock.Instant?
-        private var finals: [String] = []
+        private var firstFused: ContinuousClock.Instant?
+        private var lastFused: ContinuousClock.Instant?
+        /// 確定（L1）の到着順
+        private var primaries: [(id: UUID, text: String)] = []
+        private var readyCount = 0
+        private var outcomes: [UUID: FusionOutcome] = [:]
 
-        func record(_ piece: TranscriptPiece, at now: ContinuousClock.Instant) {
-            lock.lock()
-            defer { lock.unlock() }
-            if firstText == nil, !piece.text.isEmpty { firstText = now }
-            lastPiece = now
-            if piece.isFinal {
+        func recordText(_ text: String, at now: ContinuousClock.Instant) {
+            lock.withLock {
+                if firstText == nil, !text.isEmpty { firstText = now }
+                lastPiece = now
+            }
+        }
+
+        func recordPrimary(id: UUID, text: String, at now: ContinuousClock.Instant) {
+            lock.withLock {
+                if firstText == nil, !text.isEmpty { firstText = now }
+                lastPiece = now
                 lastFinal = now
-                finals.append(piece.text)
+                primaries.append((id, text))
+            }
+        }
+
+        func recordReady() {
+            lock.withLock { readyCount += 1 }
+        }
+
+        func recordOutcome(id: UUID, _ outcome: FusionOutcome, at now: ContinuousClock.Instant) {
+            lock.withLock {
+                if firstFused == nil { firstFused = now }
+                lastFused = now
+                outcomes[id] = outcome
             }
         }
 
@@ -257,33 +313,75 @@ enum EvalAudio {
             var firstText: ContinuousClock.Instant?
             var lastPiece: ContinuousClock.Instant?
             var lastFinal: ContinuousClock.Instant?
-            var text: String
+            var firstFused: ContinuousClock.Instant?
+            var lastFused: ContinuousClock.Instant?
+            var l1Text: String
+            var l2Text: String
+            /// 確定のうち、合成の入力が出ていない / 合成の結果が届いていない数
+            var awaitingReady: Int
+            var awaitingOutcome: Int
         }
 
         func snapshot() -> Snapshot {
-            lock.lock()
-            defer { lock.unlock() }
-            return Snapshot(firstText: firstText, lastPiece: lastPiece, lastFinal: lastFinal, text: finals.joined())
+            lock.withLock {
+                let fused = primaries.map { primary -> String in
+                    if case .fused(let text, _)? = outcomes[primary.id] { return text }
+                    return primary.text
+                }
+                return Snapshot(
+                    firstText: firstText, lastPiece: lastPiece, lastFinal: lastFinal, firstFused: firstFused,
+                    lastFused: lastFused, l1Text: primaries.map(\.text).joined(), l2Text: fused.joined(),
+                    awaitingReady: primaries.count - readyCount, awaitingOutcome: readyCount - outcomes.count)
+            }
         }
     }
 
     /// 音声の終わりの後に無音を流して結果を待つ長さの上限（ms）
     static let liveTailLimitMS = 15_000
+    /// 合成の結果がまだ残る間に、上限を延ばす長さ（ms）
+    static let fusionTailLimitMS = 30_000
     /// 音声の終わり以降に届いた最後の結果から、この間（ms）何も届かなければ待つのをやめる
     static let liveQuietMS = 2_000
 
-    /// 音声を実時間の速さで`Transcriber.feed`する。終わった後も実時間で無音を流して結果を待ち、
+    /// 音声を実時間の速さで`DualLiveTranscriber.feed`する。終わった後も実時間で無音を流して結果を待ち、
     /// 待ち終えた時点の記録だけを計測値（CERの文を含む）にする。その後の`finish()`は片付けのためで、
-    /// 強制された確定を数えると、発話中の遅れではなく終了処理の時刻が値になってしまうため
-    static func runLive(samples: [Float], locale: Locale) async throws -> LiveResult {
-        let transcriber = try await Transcriber(locale: locale, origin: Date())
+    /// 強制された確定を数えると、発話中の遅れではなく終了処理の時刻が値になってしまうため。
+    /// 確定ごとの合成は、serveと同じく`FusionWorker`へ渡す
+    static func runLive(samples: [Float], locale: Locale, glossary: Glossary, model: FusionModel?) async throws
+        -> LiveResult
+    {
+        let transcriber = try await DualLiveTranscriber(locale: locale, glossary: glossary, mode: .dual)
         let converter = try AudioConverter(from: PCMBuffer.captureFormat(), to: transcriber.inputFormat)
-        let pieces = try await transcriber.start()
+        let outputs = try await transcriber.start()
+        let worker = FusionWorker(model: model)
         let clock = ContinuousClock()
         let started = clock.now
         let arrivals = Arrivals()
+        let outcomeCollector = Task {
+            for await result in worker.outcomes {
+                arrivals.recordOutcome(id: result.id, result.outcome, at: clock.now)
+                FileHandle.standardError.write(Data("eval: L2 \(describe(result.outcome))\n".utf8))
+            }
+        }
         let collector = Task {
-            for await piece in pieces { arrivals.record(piece, at: clock.now) }
+            for await output in outputs {
+                switch output {
+                case .volatile(let text):
+                    arrivals.recordText(text, at: clock.now)
+                case .primary(let id, let candidate):
+                    arrivals.recordPrimary(id: id, text: candidate.text, at: clock.now)
+                case .candidatesReady(let id, let primary, let secondaries):
+                    arrivals.recordReady()
+                    await worker.submit(
+                        id: id,
+                        request: FusionRequest(primary: primary, secondaries: secondaries, glossary: glossary.all),
+                        priority: .mic)
+                case .log(let message):
+                    FileHandle.standardError.write(Data("eval: \(message)\n".utf8))
+                case .error(let message):
+                    FileHandle.standardError.write(Data("eval: error: \(message)\n".utf8))
+                }
+            }
         }
 
         let measured: Arrivals.Snapshot
@@ -291,9 +389,10 @@ enum EvalAudio {
             let chunkSamples = CapturePCM.sampleRate * liveChunkMS / 1000
             let audioEndMS = samples.count * 1000 / CapturePCM.sampleRate
             let limitMS = audioEndMS + liveTailLimitMS
+            let fusionLimitMS = limitMS + fusionTailLimitMS
             var sampleTime: AVAudioFramePosition = 0
             var tick = 0
-            while tick * liveChunkMS < limitMS {
+            while tick * liveChunkMS < fusionLimitMS {
                 let from = tick * chunkSamples
                 let chunk: [Float] =
                     from < samples.count
@@ -309,39 +408,89 @@ enum EvalAudio {
                 try await clock.sleep(until: started + .milliseconds(tick * liveChunkMS))
 
                 // 音声の終わり以降に結果が届き、その後しばらく何も届かなければ、待つ必要が無い。
-                // 終わり前の結果だけで打ち切ると、結果が束で遅れて届く間に、後ろの確定を取り逃がす
-                if let lastPiece = arrivals.snapshot().lastPiece,
+                // 終わり前の結果だけで打ち切ると、結果が束で遅れて届く間に、後ろの確定を取り逃がす。
+                // 合成の入力・結果が残る間は、延長した上限まで待つ
+                let snapshot = arrivals.snapshot()
+                guard let lastPiece = snapshot.lastPiece,
                     milliseconds(of: lastPiece - started) >= audioEndMS,
                     milliseconds(of: clock.now - lastPiece) >= liveQuietMS
-                {
-                    break
-                }
+                else { continue }
+                let fusionPending = snapshot.awaitingReady > 0 || snapshot.awaitingOutcome > 0
+                if !fusionPending || tick * liveChunkMS >= fusionLimitMS { break }
             }
             measured = arrivals.snapshot()
             try await transcriber.finish()
             await collector.value
+            await worker.finish()
+            await outcomeCollector.value
         } catch {
             collector.cancel()
+            outcomeCollector.cancel()
             await transcriber.cancel()
             throw error
         }
 
         let audioEnd = started + .milliseconds(samples.count * 1000 / CapturePCM.sampleRate)
         return LiveResult(
-            text: measured.text,
+            l1Text: measured.l1Text, l2Text: measured.l2Text,
             firstTextMS: measured.firstText.map { milliseconds(of: $0 - started) },
-            finalLagMS: measured.lastFinal.map { milliseconds(of: $0 - audioEnd) })
+            finalLagMS: measured.lastFinal.map { milliseconds(of: $0 - audioEnd) },
+            firstFusedMS: measured.firstFused.map { milliseconds(of: $0 - started) },
+            fusedLagMS: measured.lastFused.map { milliseconds(of: $0 - audioEnd) })
     }
 
-    /// 生音声の全sampleを`BatchTranscriber`へ渡し、確定した全phraseをつないだ文を返す
-    static func runBatch(samples: [Float], locale: Locale) async throws -> String {
+    struct BatchResult {
+        /// 2系統の一括認識（合成なし）の文
+        var stageOneText: String
+        /// 二段目の合成をした文
+        var stageTwoText: String
+    }
+
+    /// 生音声の全sampleを2系統で一括認識し（一段目）、確定ごとの合成（二段目）をして、それぞれの文を返す。
+    /// 合成は収録後の確定と同じ`StageTwoFusion`
+    static func runBatch(samples: [Float], locale: Locale, glossary: Glossary, model: FusionModel?) async throws
+        -> BatchResult
+    {
         let rawURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("notetaked-eval-\(UUID().uuidString).f32")
         try CapturePCM.encode(samples).write(to: rawURL)
-        defer { try? FileManager.default.removeItem(at: rawURL) }
+        let candidatesURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notetaked-eval-\(UUID().uuidString).candidates.jsonl")
+        defer {
+            try? FileManager.default.removeItem(at: rawURL)
+            try? FileManager.default.removeItem(at: candidatesURL)
+        }
         let source = try MappedPCMSampleSource(url: rawURL)
-        let phrases = try await BatchTranscriber.transcribe(source: source, locale: locale, progress: { _ in })
-        return phrases.map { $0.runs.map(\.text).joined() }.joined()
+        let items = try await DualBatchTranscriber.transcribe(
+            source: source, locale: locale, glossary: glossary, mode: .dual,
+            log: { FileHandle.standardError.write(Data("eval: \($0)\n".utf8)) }, progress: { _ in })
+        let stageOne = items.map { $0.phrase.runs.map(\.text).joined() }
+        let lines = items.map { item in
+            CandidatesLine(
+                utterance: UUID(), primary: item.candidates[0], secondaries: Array(item.candidates.dropFirst()))
+        }
+        try CandidatesFile.write(lines, to: candidatesURL)
+        let outcomes = try await StageTwoFusion.run(
+            candidatesURL: candidatesURL, model: model, glossary: glossary, progress: { _ in })
+        for line in lines {
+            if let outcome = outcomes[line.utterance] {
+                FileHandle.standardError.write(
+                    Data("eval: L3 \(describe(outcome)) <- S: \(line.primary.text) / D: \(line.secondaries.map(\.text))\n".utf8))
+            }
+        }
+        let stageTwo = zip(lines, stageOne).map { line, text -> String in
+            if case .fused(let fused, _)? = outcomes[line.utterance] { return fused }
+            return text
+        }
+        return BatchResult(stageOneText: stageOne.joined(), stageTwoText: stageTwo.joined())
+    }
+
+    /// 合成の結果を、採否と理由が分かる1行にする（L2 / L3が変わらない時の原因の切り分け用）
+    private static func describe(_ outcome: FusionOutcome) -> String {
+        switch outcome {
+        case .fused(let text, let basis): "fused(\(basis.rawValue)) \(text)"
+        case .kept(let reason): "kept(\(reason.recordValue)\(reason.recordDetail.map { ": \($0)" } ?? ""))"
+        }
     }
 
     private static func milliseconds(of duration: Duration) -> Int {

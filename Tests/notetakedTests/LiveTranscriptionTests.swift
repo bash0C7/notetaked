@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 import Testing
 @testable import notetaked
 
@@ -20,6 +21,14 @@ private final class OutputCollector: @unchecked Sendable {
     var finals: [LiveTranscription.Piece] {
         lock.withLock { outputs.compactMap { if case .final(let piece) = $0 { piece } else { nil } } }
     }
+
+    var candidates: [(id: UUID, primary: FusionCandidate, secondaries: [FusionCandidate])] {
+        lock.withLock {
+            outputs.compactMap {
+                if case .candidates(let id, let primary, let secondaries) = $0 { (id, primary, secondaries) } else { nil }
+            }
+        }
+    }
 }
 
 private func appendSilence(to url: URL, samples: Int) throws {
@@ -29,7 +38,7 @@ private func appendSilence(to url: URL, samples: Int) throws {
     try handle.write(contentsOf: CapturePCM.encode([Float](repeating: 0, count: samples)))
 }
 
-@Test(.timeLimit(.minutes(1))) func liveTranscriptionGivesWallClockTimesToPieces() async throws {
+@Test(.timeLimit(.minutes(1))) func liveTranscriptionGivesWallClockTimesToPiecesAndTheirFusionCandidates() async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("live-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: directory) }
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -57,7 +66,8 @@ private func appendSilence(to url: URL, samples: Int) throws {
         to: CaptureSessionPaths.metaURL(sessionDirectory: directory, source: .system))
 
     let live = try await LiveTranscription(
-        source: .system, sessionDirectory: directory, locale: Locale(identifier: "ja-JP"), startAtEnd: false)
+        source: .system, sessionDirectory: directory, locale: Locale(identifier: "ja-JP"), glossary: Glossary(),
+        mode: .dual, startAtEnd: false)
     let outputs = try await live.start()
     let collector = OutputCollector()
     let consumer = Task {
@@ -79,6 +89,15 @@ private func appendSilence(to url: URL, samples: Int) throws {
     #expect(piece.endMS > piece.startMS)
     #expect(piece.input == .system)
     #expect(piece.levelDBFS > -60)
+
+    // 確定（L1）には、同じidの合成の入力が1つ付く。その時刻も壁時計（確定のsegと同じ基準）
+    let candidates = collector.candidates.filter { $0.id == piece.id }
+    #expect(candidates.count == 1)
+    let primary = try #require(candidates.first?.primary)
+    #expect(primary.text == piece.text)
+    #expect(primary.startMS == piece.startMS)
+    #expect(primary.endMS == piece.endMS)
+    #expect(candidates.first?.secondaries.allSatisfy { $0.startMS >= anchorMS } ?? true)
 }
 
 @Test(.timeLimit(.minutes(1))) func liveTranscriptionStopsBeforeAnyAudioArrives() async throws {
@@ -86,7 +105,8 @@ private func appendSilence(to url: URL, samples: Int) throws {
     defer { try? FileManager.default.removeItem(at: directory) }
 
     let live = try await LiveTranscription(
-        source: .mic, sessionDirectory: directory, locale: Locale(identifier: "ja-JP"), startAtEnd: false)
+        source: .mic, sessionDirectory: directory, locale: Locale(identifier: "ja-JP"), glossary: Glossary(),
+        mode: .dual, startAtEnd: false)
     let outputs = try await live.start()
     let collector = OutputCollector()
     let consumer = Task {

@@ -1,6 +1,7 @@
 #if canImport(Speech)
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 
 /// serveの収録の状態（出力ファイル、Reconciler、ライブの文字起こし、capture-daemonの状態）を持ち、
 /// stdinのコマンドと文字起こしの結果が競合しないよう1つのactorへ直列化する
@@ -19,6 +20,27 @@ actor ServeSession {
                 return [(.mic, { $0 }), (.system, { _ in OwnerLabel.remote })]
             }
         }
+    }
+
+    /// ライブの文字起こしと合成の設定。serveの起動で決まる
+    struct LiveConfig: Sendable {
+        /// 認識の系統。Dの資材を用意できなければ`.single`
+        var mode: DualLiveTranscriber.Mode = .dual
+        /// 合成のmodel。nilなら（Apple Intelligenceが無効）全ての発話を`.kept(.unavailable)`にする。収録の始めに引く
+        var model: @Sendable () -> FusionModel? = { nil }
+        /// 収録後の二段目と、modelの呼び出しを譲り合うgate
+        var gate: FusionGate?
+        /// 合成へ渡す用語集。収録の始めに引く（過去の話者の名前を、次の収録から反映するため）
+        var glossary: @Sendable () -> Glossary = { Glossary() }
+        /// 収録を閉じる時に、残った合成を待つ上限。応答しないmodelで、停止や区切りが長引かないようにする
+        var drainTimeout: Duration = .seconds(5)
+    }
+
+    /// 1回の収録の、ライブの合成
+    private struct FusionRun {
+        let prefix: String
+        let worker: FusionWorker
+        let consumer: Task<Void, Never>
     }
 
     private struct LiveStream {
@@ -43,6 +65,7 @@ actor ServeSession {
     private let device: DeviceIdentity
     /// micを固定したい入力機器のUID。nilなら既定の入力を使う
     private let inputDeviceUID: String?
+    private let liveConfig: LiveConfig
 
     private let archive: SessionArchive
     private let finalizer: FinalizeQueue
@@ -51,6 +74,9 @@ actor ServeSession {
     private var reconciler = Reconciler()
     private var seq = 0
     private var live: [LiveStream] = []
+    private var fusionRun: FusionRun?
+    private var fusion = LiveFusion()
+    private var liveGlossary = Glossary()
     private var recording = false
     /// 直前に使ったprefix。同じ秒の中で開始と区切りが重なってもprefixが衝突しないよう、開始時刻をずらすのに使う
     private var lastPrefix: String?
@@ -71,7 +97,7 @@ actor ServeSession {
     init(
         outputDirectory: URL, owner: String, sourceOption: SourceOption, locale: Locale,
         control: StdioControl, device: DeviceIdentity, archive: SessionArchive, finalizer: FinalizeQueue,
-        inputDeviceUID: String? = nil
+        inputDeviceUID: String? = nil, liveConfig: LiveConfig = LiveConfig()
     ) {
         self.outputDirectory = outputDirectory
         self.owner = owner
@@ -82,6 +108,7 @@ actor ServeSession {
         self.archive = archive
         self.finalizer = finalizer
         self.inputDeviceUID = inputDeviceUID
+        self.liveConfig = liveConfig
     }
 
     /// serveが再起動する前から収録が続いていれば、同じ収録を引き継ぐ。収録中かどうかは望む状態のファイルで判断する。
@@ -231,10 +258,12 @@ actor ServeSession {
         seq: Int
     ) async -> Bool {
         var started: [StartedTranscription] = []
+        let glossary = liveConfig.glossary()
         for (source, ownerFor) in sourceOption.sources {
             do {
                 let transcription = try await LiveTranscription(
-                    source: source, sessionDirectory: sessionDirectory, locale: locale, startAtEnd: startAtEnd)
+                    source: source, sessionDirectory: sessionDirectory, locale: locale, glossary: glossary,
+                    mode: liveConfig.mode, startAtEnd: startAtEnd)
                 let outputs = try await transcription.start()
                 started.append(
                     StartedTranscription(
@@ -258,6 +287,17 @@ actor ServeSession {
             micInput = nil
         }
         captureWatcher.beginRecording(keepingSnapshot: keepingCapture)
+        fusion = LiveFusion()
+        liveGlossary = glossary
+        // 結果の受け取りより先に、合成の受け口を用意する（受け取りが先に動くと、確定済みの発話の合成を落とす）
+        let worker = FusionWorker(model: liveConfig.model(), gate: liveConfig.gate)
+        fusionRun = FusionRun(
+            prefix: prefix, worker: worker,
+            consumer: Task { [weak self] in
+                for await result in worker.outcomes {
+                    await self?.handleFusion(id: result.id, outcome: result.outcome, prefix: prefix)
+                }
+            })
         live = started.map { item in
             let source = item.source
             let streamOwner = item.owner
@@ -286,6 +326,8 @@ actor ServeSession {
         case .final(let piece):
             await recovered(.liveTranscription(source))
             await handleFinal(piece, source: source, owner: owner)
+        case .candidates(let id, let primary, let secondaries):
+            await submitFusion(id: id, primary: primary, secondaries: secondaries, source: source)
         case .log(let message):
             await control.send(.log(message))
         case .error(let message):
@@ -301,7 +343,7 @@ actor ServeSession {
         }
         seq += 1
         let segment = Segment(
-            id: UUID(),
+            id: piece.id,
             session: currentPrefix,
             seq: seq,
             device: device.id,
@@ -324,7 +366,32 @@ actor ServeSession {
             return
         }
         await recovered(.appendLive)
+        fusion.register(id: segment.id, l1Text: piece.text)
         for utterance in reconciler.apply(.segment(segment)) {
+            await control.send(.utterance(utterance))
+        }
+    }
+
+    /// micの要求をsystem音声より先に処理する（待ち行列の優先度）
+    private func submitFusion(id: UUID, primary: FusionCandidate, secondaries: [FusionCandidate], source: Source) async {
+        guard fusion.isWaiting(id: id), let run = fusionRun else { return }
+        let request = FusionRequest(primary: primary, secondaries: secondaries, glossary: liveGlossary.all)
+        await run.worker.submit(id: id, request: request, priority: source == .mic ? .mic : .watch)
+    }
+
+    /// 合成の結果を、同じidのsegへのL2の改訂として書き、文が変わったら同じidの発話を送り直す。
+    /// 収録を閉じた後に届いた結果は捨てる（書き込み先が次の収録に変わっている）
+    private func handleFusion(id: UUID, outcome: FusionOutcome, prefix: String) async {
+        guard prefix == currentPrefix, let revision = fusion.revision(id: id, outcome: outcome) else { return }
+        do {
+            try await archive.appendLive(.revision(revision))
+        } catch {
+            await fail(.appendLive, "failed to append revision: \(error)")
+            return
+        }
+        await recovered(.appendLive)
+        guard prefix == currentPrefix else { return }
+        if let utterance = fusion.applied(revision, to: &reconciler) {
             await control.send(.utterance(utterance))
         }
     }
@@ -495,6 +562,7 @@ actor ServeSession {
             await stream.consumer.value
         }
         live = []
+        await drainFusion()
         do {
             try await archive.endCurrent(endedMS: Self.ms(Date()))
         } catch {
@@ -507,6 +575,20 @@ actor ServeSession {
             await recovered(operation)
         }
         return prefix
+    }
+
+    /// ライブの文字起こしが出し切った合成の入力を処理し、結果を改訂として書き終えるまで待つ。
+    /// 上限を過ぎたら待たずに閉じる（残りはL1のまま。収録後の確定（L3）が合成し直す）
+    private func drainFusion() async {
+        guard let run = fusionRun else { return }
+        fusionRun = nil
+        let drained = await waitUpTo(liveConfig.drainTimeout) {
+            await run.worker.finish()
+            await run.consumer.value
+        }
+        if !drained {
+            await control.send(.log("\(run.prefix): ライブの合成が間に合わなかったため、残りはL1のまま閉じます"))
+        }
     }
 
     // MARK: - rotate

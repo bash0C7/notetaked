@@ -194,3 +194,42 @@ private func candidate(_ text: String, alternatives: [String] = []) -> FusionCan
     #expect(FabricationGuard.accepts(
         output: "今日は新しい機能を追加しました明日リリース", candidates: [s, d], glossary: []))
 }
+
+// 削りすぎ検査（話した内容が消える出力を通さない）
+
+private let longSentence = "今朝は少し早く目が覚めたので、コーヒーを淹れてから、昨日の打ち合わせの内容を整理することにしました。まず、録音した音声を文字に起こして、誰がどの話題について話したのかを確認します。次に、決まったことと、まだ決まっていないことを分けて、それぞれの担当者と期限を書き出します。"
+
+@Test func guardRejectsOutputThatDropsAWholeSentenceFromTheMiddleOfALongCandidate() {
+    let dropped = longSentence.replacingOccurrences(
+        of: "まず、録音した音声を文字に起こして、誰がどの話題について話したのかを確認します。", with: "")
+    #expect(!FabricationGuard.accepts(output: dropped, candidates: [candidate(longSentence)], glossary: []))
+}
+
+@Test func guardRejectsOutputThatDropsTheSecondHalfOfACandidate() {
+    let firstHalf = String(longSentence.prefix(longSentence.count / 2))
+    #expect(!FabricationGuard.accepts(output: firstHalf, candidates: [candidate(longSentence)], glossary: []))
+}
+
+@Test func guardAcceptsOutputThatOnlyAddsPunctuationToALongCandidate() {
+    let bare = longSentence.filter { !"、。".contains($0) }
+    #expect(FabricationGuard.accepts(output: longSentence, candidates: [candidate(bare)], glossary: []))
+    #expect(FabricationGuard.accepts(output: bare, candidates: [candidate(longSentence)], glossary: []))
+}
+
+@Test func guardAcceptsASingleGlossaryReplacementInALongCandidate() {
+    let heard = longSentence.replacingOccurrences(of: "打ち合わせ", with: "あうちあわせ")
+    #expect(FabricationGuard.accepts(
+        output: longSentence.replacingOccurrences(of: "打ち合わせ", with: "ウチアワセ"),
+        candidates: [candidate(heard)], glossary: ["ウチアワセ"]))
+}
+
+@Test func guardAcceptsASwitchToTheOtherCandidateEvenIfTheFirstOneIsFarFromIt() {
+    let s = FusionCandidate(engine: .speech, text: "ネタテイクの動作を確認しました", startMS: 0, endMS: 1_000)
+    let d = FusionCandidate(engine: .dictation, text: "notetakedの動作を確認しました", startMS: 0, endMS: 1_000)
+    #expect(FabricationGuard.accepts(output: "notetakedの動作を確認しました", candidates: [s, d], glossary: ["notetaked"]))
+}
+
+@Test func guardAllowsUpToTwoUnexplainedDeletionsInAShortCandidateButNotThree() {
+    #expect(FabricationGuard.accepts(output: "今日は晴れです", candidates: [candidate("えー今日は晴れです")], glossary: []))
+    #expect(!FabricationGuard.accepts(output: "晴れです", candidates: [candidate("えー今日は晴れです")], glossary: []))
+}

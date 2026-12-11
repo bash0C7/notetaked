@@ -36,6 +36,11 @@ struct Serve: AsyncParsableCommand {
         help: "Pin mic input to this device UID if connected (optional; falls back to OS default)")
     var inputDeviceUID: String?
 
+    @Option(
+        name: .customLong("glossary"),
+        help: "Glossary JSON (terms for the fusion LLM). Defaults to ~/Library/Application Support/Notetake/glossary.json")
+    var glossaryPath: String?
+
     func run() async throws {
         #if canImport(Speech)
         guard #available(macOS 26, iOS 26, *) else {
@@ -54,6 +59,23 @@ struct Serve: AsyncParsableCommand {
     }
 
     #if canImport(Speech)
+    /// 用語集は、設定の`glossary.json`の用語と、ownerと過去の収録の話者の名前。収録の始めと二段目の始めに引き直す。
+    /// 読めない用語集は空として続け、理由をstderr（serve.log）へ出す
+    private static func glossaryProvider(glossaryURL: URL, owner: String, outputDirectory: URL) -> @Sendable () -> Glossary {
+        {
+            var base = Glossary()
+            if FileManager.default.fileExists(atPath: glossaryURL.path) {
+                do {
+                    base = try Glossary.load(from: glossaryURL)
+                } catch {
+                    FileHandle.standardError.write(Data("serve: 用語集を読めません（\(glossaryURL.path)）: \(error)\n".utf8))
+                }
+            }
+            return GlossarySources.assemble(
+                base: base, owner: owner, pastSpeakerNames: GlossarySources.pastSpeakerNames(in: outputDirectory))
+        }
+    }
+
     @available(macOS 26, iOS 26, *)
     private func runServe(sourceOption: ServeSession.SourceOption) async throws {
         let outputURL = URL(fileURLWithPath: outputDirectory)
@@ -65,6 +87,15 @@ struct Serve: AsyncParsableCommand {
 
         let selectedLocale = Locale(identifier: locale)
         try await Transcriber.ensureAssets(locale: selectedLocale)
+        // Dの資材（OSが管理するSpeechの資材）。無くてもSだけで動かす
+        var liveMode = DualLiveTranscriber.Mode.dual
+        var startupLogs: [String] = []
+        do {
+            try await Transcriber.ensureDictationAssets(locale: selectedLocale)
+        } catch {
+            liveMode = .single
+            startupLogs.append("Dの資材を用意できないため、Sだけでライブの文字起こしをする: \(error)")
+        }
 
         guard let executable = Bundle.main.executableURL else {
             throw ValidationError("cannot locate the notetaked executable to run finalize")
@@ -73,6 +104,15 @@ struct Serve: AsyncParsableCommand {
         let device = DeviceIdentity.load()
         let archive = SessionArchive()
         let stdioControl = StdioControl()
+        let glossaryURL = glossaryPath.map { URL(fileURLWithPath: $0) } ?? GlossaryFile.defaultURL
+        let glossaryProvider = Self.glossaryProvider(glossaryURL: glossaryURL, owner: owner, outputDirectory: outputURL)
+        let fusionModel = SharedFusionModel()
+        let fusionGate = FusionGate()
+        if fusionModel.current() == nil {
+            startupLogs.append(
+                "合成のmodelが使えないため、合成なしで動かす（全ての発話をL1のまま残す）: "
+                    + (FoundationModelFuser.unavailabilityReason() ?? "理由不明"))
+        }
         let finalizer = FinalizeQueue(
             dependencies: FinalizeQueue.Dependencies(
                 archive: archive, deviceID: device.id, rawBase: URL(fileURLWithPath: NSTemporaryDirectory()),
@@ -87,14 +127,19 @@ struct Serve: AsyncParsableCommand {
                 now: Date.init,
                 sleep: { try await Task.sleep(for: .seconds($0)) },
                 emit: { await stdioControl.send($0) },
-                fusionModel: { FoundationModelFuser.makeIfAvailable() }))
+                fusionModel: { fusionModel.current() }, glossary: glossaryProvider, fusionGate: fusionGate))
         let session = ServeSession(
             outputDirectory: outputURL, owner: owner, sourceOption: sourceOption,
             locale: selectedLocale, control: stdioControl, device: device,
-            archive: archive, finalizer: finalizer, inputDeviceUID: inputDeviceUID)
+            archive: archive, finalizer: finalizer, inputDeviceUID: inputDeviceUID,
+            liveConfig: ServeSession.LiveConfig(
+                mode: liveMode, model: { fusionModel.current() }, gate: fusionGate, glossary: glossaryProvider))
 
         await stdioControl.send(
             .status(StatusEvent(recording: false, sources: [], outputDirectory: outputURL.path)))
+        for line in startupLogs {
+            await stdioControl.send(.log(line))
+        }
 
         await session.resumeIfRecording()
         await session.recoverFinalizations()

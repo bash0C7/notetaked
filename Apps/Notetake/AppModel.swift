@@ -233,6 +233,40 @@ final class AppModel {
         }
     }
 
+    // MARK: - 用語集
+
+    /// 用語集の保存に失敗した理由。成功すれば消える
+    private(set) var glossaryError: String?
+
+    /// 設定の用語集（1行1語）。ファイルが無ければ空
+    func glossaryText() -> String {
+        do {
+            glossaryError = nil
+            return GlossaryFile.lines(from: try GlossaryFile.readTerms(from: GlossaryFile.defaultURL))
+        } catch {
+            glossaryError = "用語集を読めません: \(error.localizedDescription)"
+            return ""
+        }
+    }
+
+    /// 1行1語の入力を保存する。変わっていれば、serveの再起動を予約する（serveは起動時に用語集を読む）。
+    /// 読めない既存のファイルは上書きせず、理由を出す
+    func saveGlossary(lines text: String) {
+        let terms = GlossaryFile.terms(fromLines: text)
+        do {
+            guard terms != (try GlossaryFile.readTerms(from: GlossaryFile.defaultURL)) else { return }
+            try GlossaryFile.writeTerms(terms, to: GlossaryFile.defaultURL)
+            glossaryError = nil
+        } catch {
+            glossaryError = "用語集を保存できません: \(error.localizedDescription)"
+            return
+        }
+        // 起動引数は変わらないので、起動済みの引数の記録を捨てて、引数が変わった時と同じ経路に乗せる
+        // （録音中なら`restartPending`にして、収録が終わってから再起動する）
+        launchedArguments = nil
+        ensureDaemon()
+    }
+
     // MARK: - Daemon lifecycle
 
     private func desiredArguments(outputDirectory: URL) -> [String] {

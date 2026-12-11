@@ -18,10 +18,12 @@ public enum StageTwoFusion {
     ///   （sourceごとの音声先頭からのms）で並べる。mic / systemは音声の始点が違うので、呼び出し側が
     ///   取り込み済みの壁時計の時刻を渡す
     /// - Parameter timeout: 1件ごとのmodelの待ち
+    /// - Parameter gate: 渡すと、ライブの合成と1件ずつ譲り合う（ライブの待ち行列が空の時だけ進む）。待つ間に取り消されたら`CancellationError`
     /// - Parameter progress: 結果が出た行の割合（0...1）。済んでいる行は数えない
     public static func run(
         candidatesURL: URL, model: FusionModel?, glossary: Glossary, only: Set<UUID>? = nil,
-        startTimes: [UUID: Int64] = [:], timeout: Duration = .seconds(10), progress: @escaping @Sendable (Double) -> Void
+        startTimes: [UUID: Int64] = [:], timeout: Duration = .seconds(10), gate: FusionGate? = nil,
+        progress: @escaping @Sendable (Double) -> Void
     ) async throws -> [UUID: FusionOutcome] {
         let lines = try CandidatesFile.read(from: candidatesURL).filter { only?.contains($0.utterance) ?? true }
         // 文脈は発話の時系列順。2つのsourceの行が混ざっていても、直前の発話を並べられる
@@ -39,9 +41,9 @@ public enum StageTwoFusion {
                 outcome = existing
             } else {
                 try Task.checkCancellation()
-                outcome = await fuse(
+                outcome = try await fuse(
                     line, model: model, context: Array(sentences.suffix(contextLimit)), glossary: glossary,
-                    timeout: timeout)
+                    timeout: timeout, gate: gate)
                 var fused = line
                 fused.fused = outcome.candidateFusion
                 try CandidatesFile.append(fused, to: candidatesURL)
@@ -67,11 +69,13 @@ public enum StageTwoFusion {
     }
 
     private static func fuse(
-        _ line: CandidatesLine, model: FusionModel?, context: [String], glossary: Glossary, timeout: Duration
-    ) async -> FusionOutcome {
+        _ line: CandidatesLine, model: FusionModel?, context: [String], glossary: Glossary, timeout: Duration,
+        gate: FusionGate?
+    ) async throws -> FusionOutcome {
         guard let model else { return .kept(reason: .unavailable) }
         let request = FusionRequest(
             primary: line.primary, secondaries: line.secondaries, context: context, glossary: glossary.all)
-        return await FusionExecution.outcome(model: model, request: request, timeout: timeout)
+        guard let gate else { return await FusionExecution.outcome(model: model, request: request, timeout: timeout) }
+        return try await gate.runStageTwo { await FusionExecution.outcome(model: model, request: request, timeout: timeout) }
     }
 }

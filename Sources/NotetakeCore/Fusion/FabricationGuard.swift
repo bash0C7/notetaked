@@ -10,10 +10,22 @@ public enum FabricationGuard {
     /// （固有名詞の聞き違いを直すため）。用語集の語を無関係な場所に差し込む作りすぎは、
     /// 置き換える相手が無い純粋な挿入になるので通さない。
     /// どちらの規則でも、数字の列は候補に同じ形で在るものだけ、長さは最長の候補textの1.3倍までを許す。
+    /// さらに、話した内容が消えていないこと（削りすぎ検査）を追加の条件にする。出力が、どれか1つの候補（SまたはDのtext）を、
+    /// 用語集の置換で説明できない削除をほぼせずに保っていなければ通さない（`isTrimmedTooMuch`）。
     public static func accepts(output: String, candidates: [FusionCandidate], glossary: [String]) -> Bool {
         let normalizedOutput = normalize(output)
         guard !normalizedOutput.isEmpty else { return false }
+        guard passesFabricationRules(normalizedOutput, output: output, candidates: candidates, glossary: glossary)
+        else { return false }
+        let glossaryTerms = glossary.map(normalize).filter { !$0.isEmpty }
+        let texts = candidates.map { normalize($0.text) }.filter { !$0.isEmpty }
+        return texts.contains { keepsNearlyAll(of: $0, in: normalizedOutput, glossary: glossaryTerms) }
+    }
 
+    /// 作りすぎ検査（候補に無い内容を足していないか）
+    private static func passesFabricationRules(
+        _ normalizedOutput: String, output: String, candidates: [FusionCandidate], glossary: [String]
+    ) -> Bool {
         let texts = candidates.map { normalize($0.text) }
         let candidateTexts = candidates.flatMap { [$0.text] + $0.alternatives }.map(normalize).filter { !$0.isEmpty }
         // 長い入力はLCSの表が大きくなるので、検査せずL1に倒す。
@@ -34,6 +46,22 @@ public enum FabricationGuard {
     }
 
     private static let maxCharacters = 2_000
+
+    // 削りすぎ検査: 用語集の置換で説明できない削除の上限（候補の何%か）と、割合に関わらず常に許す文字数。
+    // 常に許すのは、短い文の句読点まわりや「えー」1つを落とせるようにするため。
+    private static let maxUnexplainedDeletionPercent = 10
+    private static let alwaysAllowedDeletion = 2
+
+    /// `candidate`から、用語集の語への置換と組にならない削除が、上限を超えずに`output`が残っているか。
+    /// 長い塊の途中の文や末尾が消える出力（要約・省略）を通さない
+    private static func keepsNearlyAll(of candidate: String, in output: String, glossary: [String]) -> Bool {
+        var unexplained = 0
+        for hunk in diffHunks(Array(candidate), Array(output)) where !hunk.deleted.isEmpty {
+            if !hunk.inserted.isEmpty, glossary.contains(String(hunk.inserted)) { continue }
+            unexplained += hunk.deleted.count
+        }
+        return unexplained <= max(alwaysAllowedDeletion, candidate.count * maxUnexplainedDeletionPercent / 100)
+    }
 
     // 出力の長さの上限（最長の候補textの何/10倍か）。継ぎはぎで長くなった出力を通さない。
     private static let maxOutputTenths = 13

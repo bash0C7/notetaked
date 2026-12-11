@@ -52,6 +52,8 @@ actor FinalizeQueue {
         var glossary: @Sendable () -> Glossary = { Glossary() }
         /// 合成1件の待ち
         var fusionTimeout: Duration = .seconds(10)
+        /// ライブの合成と二段目がmodelを同時に呼ばないための直列のgate。serveが1つ作って両方へ渡す
+        var fusionGate: FusionGate?
     }
 
     private let dependencies: Dependencies
@@ -255,7 +257,8 @@ actor FinalizeQueue {
             let outcomes = try await StageTwoFusion.run(
                 candidatesURL: candidatesURL, model: model, glossary: glossary,
                 only: Set(lines.map(\.utterance).filter { texts[$0] != nil }),
-                startTimes: StageTwoPlan.finalStarts(records: records), timeout: dependencies.fusionTimeout
+                startTimes: StageTwoPlan.finalStarts(records: records), timeout: dependencies.fusionTimeout,
+                gate: dependencies.fusionGate
             ) { [weak self] fraction in
                 Task { await self?.noteFusionProgress(fraction, prefix: prefix) }
             }
