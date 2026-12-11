@@ -9,7 +9,7 @@ enum RecorderError: Error {
     case microphoneUnavailable
 }
 
-/// マイク入力（AVCaptureSession）→ 16kHz mono → `LiveSessionPipeline`（生音声の保存と、2系統の文字起こし）をつなぐiPhone側のpipeline。
+/// マイク入力（AVCaptureSession）→ 16kHz mono → `LiveRecordingSession`（生音声の保存と、2系統の文字起こし）をつなぐiPhone側のpipeline。
 /// 空間収録（FOA）対応機材ではW chをpipelineへ、4chをDirectionEstimatorへ流し、発話ごとの方位と、
 /// 1秒ごとの方位（生音声のmetaの`direction`行）を作る
 @available(iOS 26, *)
@@ -59,7 +59,7 @@ actor Recorder {
     private var delegate: SampleDelegate?
     private let queue = DispatchQueue(label: "io.github.bash0c7.notetake.capture")
     /// 収録中のライブ処理。区切りで新しいものへ替わる
-    private var pipeline: LiveSessionPipeline?
+    private var pipeline: LiveRecordingSession?
     /// 取り込みformat → 16kHz mono Float32（非FOA時）、または W ch のmono float → 16kHz mono Float32（FOA時）
     private var converter: AudioConverter?
     private var estimator = DirectionEstimator()
@@ -92,15 +92,15 @@ actor Recorder {
     }
 
     /// マイクを開いて収録を始める。`makePipeline`は、開いた入力機器と方位の口を受け取り、始め終えた
-    /// `LiveSessionPipeline`を返す（失敗したら投げる）。戻り値は始めたpipeline。
+    /// `LiveRecordingSession`を返す（失敗したら投げる）。戻り値は始めたpipeline。
     /// `mixWithOthers`は、Watch受信モードの無音再生が動いている時に真にする。`AVCaptureSession`が組むaudio session
     /// （PlayAndRecord）を、無音再生を止めずに両立させる（理由は`WatchListener`）
     func start(
         mixWithOthers: Bool = false,
         makePipeline: @Sendable (InputDevice, @escaping @Sendable (Int64, Int64) async -> Direction?) async throws
-            -> LiveSessionPipeline,
+            -> LiveRecordingSession,
         onLevel: @escaping @Sendable (Int64, Double) -> Void
-    ) async throws -> LiveSessionPipeline {
+    ) async throws -> LiveRecordingSession {
         guard session == nil, !isStarting else { throw RecorderError.alreadyRunning }
         isStarting = true
         defer { isStarting = false }
@@ -168,8 +168,8 @@ actor Recorder {
     /// 切り替えの間の音声は古い方へ入り、欠けない。古いpipelineは閉じて（残りの合成は裏で待つ）返す
     func rotate(
         makePipeline: @Sendable (InputDevice, @escaping @Sendable (Int64, Int64) async -> Direction?) async throws
-            -> LiveSessionPipeline
-    ) async throws -> (closed: LiveSessionPipeline, started: LiveSessionPipeline) {
+            -> LiveRecordingSession
+    ) async throws -> (closed: LiveRecordingSession, started: LiveRecordingSession) {
         guard session != nil, let old = pipeline else { throw RecorderError.notRunning }
         let started = try await makePipeline(input, directionProvider())
         // `ingest`は`await`の間に再入されるので、切り替えは1つの同期の区間で行う
@@ -180,7 +180,7 @@ actor Recorder {
     }
 
     /// マイクを止め、収録を閉じる。閉じたpipelineを返す（残りの合成の待ちは`settled()`）
-    func stop() async -> LiveSessionPipeline? {
+    func stop() async -> LiveRecordingSession? {
         guard let session else { return nil }
         session.stopRunning()
         self.session = nil
@@ -271,7 +271,7 @@ actor Recorder {
     /// 1秒ごとに、その窓の水平方位を生音声のmetaへ足す（収録後の確定が、発話の時間範囲の方位を作る材料）。
     /// 発話ごとの方位の問い合わせは古いフレームを捨てるので、窓の問い合わせは複製で行う
     private func noteDirectionWindow(
-        to pipeline: LiveSessionPipeline, firstSample: Int64, sampleCount: Int64, startMS: Int64, endMS: Int64
+        to pipeline: LiveRecordingSession, firstSample: Int64, sampleCount: Int64, startMS: Int64, endMS: Int64
     ) async {
         let window = directionWindow ?? (sample: firstSample, startMS: startMS)
         directionWindow = window

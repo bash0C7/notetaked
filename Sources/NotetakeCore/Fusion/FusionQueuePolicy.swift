@@ -30,6 +30,13 @@ public struct FusionQueuePolicy: Sendable {
         return dropped
     }
 
+    /// 待ち行列から取り下げる。返すのは実際に待っていて外したid（modelへ渡った後のものは含まれない）
+    public mutating func withdraw(_ ids: Set<UUID>) -> [UUID] {
+        let withdrawn = entries.filter { ids.contains($0.id) }.map(\.id)
+        entries.removeAll { ids.contains($0.id) }
+        return withdrawn
+    }
+
     public mutating func next() -> UUID? {
         let index = entries.firstIndex { $0.priority == .mic } ?? entries.indices.first
         guard let index else { return nil }

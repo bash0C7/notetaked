@@ -85,6 +85,14 @@ public actor FusionWorker {
         if dropped > 0 { await gate?.liveDemandSettled(dropped) }
     }
 
+    /// まだmodelへ渡していない要求を待ち行列から取り下げる。結果は出さない。
+    /// modelへ渡った1件は止めない（応答しないことがある呼び出しを、こちらからは止められないため）
+    public func withdraw(_ ids: some Sequence<UUID>) async {
+        let withdrawn = policy.withdraw(Set(ids))
+        for id in withdrawn { requests[id] = nil }
+        if !withdrawn.isEmpty { await gate?.liveDemandSettled(withdrawn.count) }
+    }
+
     /// 待ち行列が空になるまで処理して`outcomes`を閉じる
     public func finish() async {
         closed = true

@@ -2,9 +2,9 @@ import Foundation
 import NotetakeCore
 import NotetakeEngine
 
-/// iPhoneの収録ごとのライブ処理（`LiveSessionPipeline`）を作り、app全体で1つの合成の入口（`FusionService`）を持つ。
+/// iPhoneの収録ごとのライブ処理（lane 1本の`LiveRecordingSession`）を作り、app全体で1つの合成の入口（`FusionService`）を持つ。
 /// mic収録の要求は`.mic`、Watch収録の要求は`.watch`の優先度で同じ待ち行列へ入る。
-/// Watch収録は別の`LiveSessionPipeline`をここから同時に作って動かす（`WatchRecordingIngest`が呼ぶ）。
+/// Watch収録は別の`LiveRecordingSession`をここから同時に作って動かす（`WatchRecordingIngest`が呼ぶ）。
 /// 収録後の二段目（L3）と整形も同じ`fusion`を通るので、modelはappで1つになり、modelの呼び出しは譲り合う
 @available(iOS 26, *)
 final class MobileLivePipeline: Sendable {
@@ -42,19 +42,24 @@ final class MobileLivePipeline: Sendable {
         prefix: String, source: Source, platform: Platform = .ios, owner: String, deviceID: String, deviceName: String, input: InputDevice,
         locale: Locale, mode: DualLiveTranscriber.Mode,
         direction: (@Sendable (Int64, Int64) async -> Direction?)?
-    ) async throws -> LiveSessionPipeline {
+    ) async throws -> LiveRecordingSession {
         let glossary = GlossaryBuilder.load(
             glossaryURL: GlossaryStore.defaultURL, owner: owner, outputDirectory: MobileRecordingStore.documentsDirectory()
         ) { Diag.log("glossary: \($0)") }
         let transcriber = try await DualLiveTranscriber(locale: locale, glossary: glossary, mode: mode)
-        let pipeline = try LiveSessionPipeline(
+        let captureDirectory = MobileRecordingStore.captureDirectory(prefix: prefix)
+        let lane = try SourceLane(
+            configuration: .init(
+                source: source, captureDirectory: captureDirectory, inputDevice: input,
+                priority: source == .mic ? .mic : .watch, direction: direction),
+            transcriber: transcriber)
+        let session = try LiveRecordingSession(
             configuration: .init(
                 prefix: prefix, outputDirectory: MobileRecordingStore.documentsDirectory(),
-                captureDirectory: MobileRecordingStore.captureDirectory(prefix: prefix), source: source,
-                platform: platform, deviceID: deviceID, deviceName: deviceName, owner: owner, glossary: glossary,
-                priority: source == .mic ? .mic : .watch, input: input, direction: direction),
-            transcriber: transcriber, fusion: fusion)
-        try await pipeline.begin()
-        return pipeline
+                sessionInfoDirectory: captureDirectory, platform: platform, deviceID: deviceID,
+                deviceName: deviceName, owner: owner, glossary: glossary),
+            lanes: [lane], archive: SessionArchive(), fusion: fusion)
+        try await session.begin()
+        return session
     }
 }

@@ -50,12 +50,11 @@ final class MobileStyleSessionSpeechTests: XCTestCase {
         let samples = try fixtureSamples("plain")
         let transcriber = try await DualLiveTranscriber(locale: locale, glossary: Glossary(), mode: .dual)
         let prefix = "2026-12-11_153045-iphone"
-        let pipeline = try LiveSessionPipeline(
-            configuration: .init(
-                prefix: prefix, outputDirectory: root.appendingPathComponent("Documents"),
-                captureDirectory: root.appendingPathComponent("capture/\(prefix)"), deviceID: "d", deviceName: "n",
-                owner: "私", input: InputDevice(name: "iPhone", uid: "u", spatial: false)),
-            transcriber: transcriber, fusion: FusionService(model: { FakeFusionModel.echo() }))
+        let pipeline = try makeSingleLaneSession(
+            prefix: prefix, outputDirectory: root.appendingPathComponent("Documents"),
+            captureDirectory: root.appendingPathComponent("capture/\(prefix)"), deviceID: "d", deviceName: "n",
+            input: InputDevice(name: "iPhone", uid: "u", spatial: false), transcriber: transcriber,
+            fusion: FusionService(model: { FakeFusionModel.echo() }))
         try await pipeline.begin()
 
         let startMS: Int64 = 1_800_000_000_000

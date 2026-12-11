@@ -4,19 +4,19 @@ import XCTest
 
 @testable import NotetakeEngine
 
-/// iPhoneの単独収録と同じ組み立て（`LiveSessionPipeline` + `FusionService` + `DualLiveTranscriber`）を、
+/// iPhoneの単独収録と同じ組み立て（`LiveRecordingSession`（lane 1本） + `FusionService` + `DualLiveTranscriber`）を、
 /// 偽の認識で回す。Speechが使えないiOSシミュレーターでも走る。本物のSpeechの経路は`DualLiveTranscriberSpeechTests`が持つ
 final class MobileStyleSessionTests: XCTestCase {
     private actor EventCollector {
-        private(set) var events: [LiveSessionEvent] = []
+        private(set) var events: [LiveRecordingEvent] = []
         private(set) var ended = false
 
-        func run(_ stream: AsyncStream<LiveSessionEvent>) async {
+        func run(_ stream: AsyncStream<LiveRecordingEvent>) async {
             for await event in stream { events.append(event) }
             ended = true
         }
 
-        func waitUntil(timeout: TimeInterval = 5, _ predicate: @Sendable ([LiveSessionEvent]) -> Bool) async -> Bool {
+        func waitUntil(timeout: TimeInterval = 5, _ predicate: @Sendable ([LiveRecordingEvent]) -> Bool) async -> Bool {
             let deadline = Date().addingTimeInterval(timeout)
             while Date() < deadline {
                 if predicate(events) { return true }
@@ -36,7 +36,7 @@ final class MobileStyleSessionTests: XCTestCase {
     }
 
     private struct Rig {
-        let pipeline: LiveSessionPipeline
+        let pipeline: LiveRecordingSession
         let speech: ScriptedRecognizer
         let dictation: ScriptedRecognizer
         let collector: EventCollector
@@ -81,13 +81,10 @@ final class MobileStyleSessionTests: XCTestCase {
         let captureDirectory = root.appendingPathComponent("capture/\(prefix)", isDirectory: true)
         try FileManager.default.createDirectory(at: captureDirectory, withIntermediateDirectories: true)
         try prepareCapture(captureDirectory)
-        let pipeline = try LiveSessionPipeline(
-            configuration: .init(
-                prefix: prefix, outputDirectory: documents, captureDirectory: captureDirectory, source: source,
-                platform: platform, deviceID: "iphone-1", deviceName: "テストのiPhone", owner: "私",
-                glossary: Glossary(terms: ["Notetake"]), priority: priority, input: input,
-                drainTimeout: drainTimeout, direction: direction),
-            transcriber: transcriber, fusion: fusion)
+        let pipeline = try makeSingleLaneSession(
+            prefix: prefix, outputDirectory: documents, captureDirectory: captureDirectory, source: source,
+            platform: platform, glossary: Glossary(terms: ["Notetake"]), priority: priority, input: input,
+            drainTimeout: drainTimeout, direction: direction, transcriber: transcriber, fusion: fusion)
         try await pipeline.begin()
         let collector = EventCollector()
         let stream = pipeline.events
@@ -283,7 +280,7 @@ final class MobileStyleSessionTests: XCTestCase {
         XCTAssertNil(second)
         let fed = await rig.speech.fedFrames
         XCTAssertEqual(fed, 0)
-        let errors = await rig.collector.events.compactMap { if case .error(let t) = $0 { t } else { nil } }
+        let errors = await rig.collector.events.compactMap { if case .error(let f) = $0 { f.message } else { nil } }
         XCTAssertEqual(errors.count, 1, "失敗が続いても、始まった時に1度だけ: \(errors)")
         XCTAssertTrue(errors.first?.contains("生音声を書けません") ?? false)
     }
@@ -328,13 +325,10 @@ final class MobileStyleSessionTests: XCTestCase {
             speech: ScriptedRecognizer(format: format), dictation: nil, inputFormat: format)
 
         XCTAssertThrowsError(
-            try LiveSessionPipeline(
-                configuration: .init(
-                    prefix: "p", outputDirectory: root, captureDirectory: root, deviceID: "d", deviceName: "n",
-                    owner: "私", input: input),
-                transcriber: transcriber, fusion: FusionService(model: { nil }))
+            try SourceLane(
+                configuration: .init(captureDirectory: root, inputDevice: input), transcriber: transcriber)
         ) { error in
-            XCTAssertEqual(error as? LiveSessionPipelineError, .unsupportedSampleRate(48_000))
+            XCTAssertEqual(error as? SourceLaneError, .unsupportedSampleRate(48_000))
         }
     }
 

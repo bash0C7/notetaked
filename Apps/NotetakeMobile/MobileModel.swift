@@ -281,9 +281,9 @@ final class MobileModel {
     }
 
     /// Watchの収録のライブ処理の出来事。発話の本文は画面（Watchの状態の最後の文字）へだけ出し、logへは入れない
-    private func handleWatchLive(_ event: LiveSessionEvent) {
+    private func handleWatchLive(_ event: LiveRecordingEvent) {
         switch event {
-        case .volatile:
+        case .volatile, .recovered:
             break
         case .utterance(let utterance):
             wakeResponder.activity(atMS: Self.currentMS())
@@ -291,8 +291,8 @@ final class MobileModel {
             watchStatusChanged()
         case .log(let message):
             Diag.log("watch live: \(message)")
-        case .error(let message):
-            lastError = message
+        case .error(let failure):
+            lastError = failure.message
         }
     }
 
@@ -312,7 +312,7 @@ final class MobileModel {
 
     /// Watchの収録が閉じた（終わりの印の番号までそろった、または最後の小片から30分たった）時。
     /// ライブの合成の残りを待ち終えてから、小片をつないだ全体で確定（L3）する
-    private func watchRecordingClosed(prefix: String, pipeline: LiveSessionPipeline?) {
+    private func watchRecordingClosed(prefix: String, pipeline: LiveRecordingSession?) {
         refreshRecordings()
         Task { @MainActor in
             await pipeline?.settled()
@@ -628,7 +628,7 @@ final class MobileModel {
     /// 閉じた収録の合成の残りの待ちを、開始・区切り・停止の列（`lifecycleTask`）の外で行う。列の中で待つと、
     /// 次の操作が最大で待ちの上限（5秒）塞がれる。遅れて届いた結果は、閉じた収録の記録へ足され、
     /// 表示は収録のprefixが表示中のものと一致する時だけ上書きされる（`LiveDisplay`）
-    private func settleInBackground(_ pipeline: LiveSessionPipeline) {
+    private func settleInBackground(_ pipeline: LiveRecordingSession) {
         Task { @MainActor in
             await pipeline.settled()
             self.refreshRecordings()
@@ -672,10 +672,10 @@ final class MobileModel {
     /// 届いても、prefixが違うので表示へ混ぜない
     private func openPipeline(
         prefix: String, input: InputDevice, direction: @escaping @Sendable (Int64, Int64) async -> Direction?
-    ) async throws -> LiveSessionPipeline {
+    ) async throws -> LiveRecordingSession {
         // 開く途中の`session.json`の書き込みも、開いている収録として見せる
         openMicRecordings.opened(prefix)
-        let pipeline: LiveSessionPipeline
+        let pipeline: LiveRecordingSession
         do {
             pipeline = try await livePipeline.open(
                 prefix: prefix, source: .mic, owner: settings.ownerName, deviceID: settings.deviceID,
@@ -697,9 +697,9 @@ final class MobileModel {
         return pipeline
     }
 
-    private func handle(_ event: LiveSessionEvent, prefix: String) {
+    private func handle(_ event: LiveRecordingEvent, prefix: String) {
         switch event {
-        case .volatile(let text):
+        case .volatile(_, let text):
             display.setVolatile(text, prefix: prefix)
         case .utterance(let utterance):
             if display.apply(utterance) == .added {
@@ -707,8 +707,10 @@ final class MobileModel {
             }
         case .log(let message):
             Diag.log("live: \(message)")
-        case .error(let message):
-            lastError = message
+        case .error(let failure):
+            lastError = failure.message
+        case .recovered:
+            break
         }
     }
 

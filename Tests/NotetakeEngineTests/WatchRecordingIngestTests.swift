@@ -40,7 +40,7 @@ final class WatchRecordingIngestTests: XCTestCase {
 
     private actor Closings {
         private(set) var items: [(prefix: String, hadPipeline: Bool, reason: WatchRecordingCloseReason)] = []
-        func record(_ prefix: String, _ pipeline: LiveSessionPipeline?, _ reason: WatchRecordingCloseReason) {
+        func record(_ prefix: String, _ pipeline: LiveRecordingSession?, _ reason: WatchRecordingCloseReason) {
             items.append((prefix, pipeline != nil, reason))
         }
     }
@@ -49,9 +49,9 @@ final class WatchRecordingIngestTests: XCTestCase {
     private actor Recognizers {
         private(set) var speech: [ScriptedRecognizer] = []
         private(set) var dictation: [ScriptedRecognizer] = []
-        private(set) var pipelines: [LiveSessionPipeline] = []
+        private(set) var pipelines: [LiveRecordingSession] = []
         var openCount = 0
-        func add(_ pipeline: LiveSessionPipeline, speech: ScriptedRecognizer, dictation: ScriptedRecognizer) {
+        func add(_ pipeline: LiveRecordingSession, speech: ScriptedRecognizer, dictation: ScriptedRecognizer) {
             pipelines.append(pipeline)
             self.speech.append(speech)
             self.dictation.append(dictation)
@@ -67,7 +67,7 @@ final class WatchRecordingIngestTests: XCTestCase {
         func set(_ newValue: Bool) { lock.withLock { value = newValue } }
     }
 
-    /// 生音声の書き込みを、数えて失敗させる偽（`LiveSessionPipeline.setWriteFault`へ渡す）
+    /// 生音声の書き込みを、数えて失敗させる偽（`LiveRecordingSession.setWriteFault`へ渡す）
     private final class WriteFault: @unchecked Sendable {
         private let lock = NSLock()
         private var calls = 0
@@ -140,13 +140,12 @@ final class WatchRecordingIngestTests: XCTestCase {
                 let transcriber = DualLiveTranscriber(
                     speech: speech, dictation: dictation, inputFormat: ScriptedRecognizer.format, tickMS: 10,
                     nowMS: { 0 })
-                let pipeline = try LiveSessionPipeline(
-                    configuration: .init(
-                        prefix: prefix, outputDirectory: documents,
-                        captureDirectory: root.appendingPathComponent("capture/\(prefix)", isDirectory: true),
-                        source: .watch, platform: .watchos, deviceID: chunk.device, deviceName: chunk.deviceName,
-                        owner: chunk.owner, glossary: Glossary(), priority: .watch,
-                        input: InputDevice(name: "Apple Watch", uid: chunk.device, spatial: false)),
+                let pipeline = try makeSingleLaneSession(
+                    prefix: prefix, outputDirectory: documents,
+                    captureDirectory: root.appendingPathComponent("capture/\(prefix)", isDirectory: true),
+                    source: .watch, platform: .watchos, deviceID: chunk.device, deviceName: chunk.deviceName,
+                    owner: chunk.owner, priority: .watch,
+                    input: InputDevice(name: "Apple Watch", uid: chunk.device, spatial: false),
                     transcriber: transcriber, fusion: fusion)
                 try await pipeline.begin()
                 await pipeline.setWriteFault { try fault.check() }
@@ -687,11 +686,9 @@ final class WatchRecordingIngestTests: XCTestCase {
         let micPrefix = "2026-12-11_153045-iphone"
         let micSpeech = ScriptedRecognizer()
         let micDictation = ScriptedRecognizer()
-        let micPipeline = try LiveSessionPipeline(
-            configuration: .init(
-                prefix: micPrefix, outputDirectory: documents, captureDirectory: captureDirectory(micPrefix),
-                source: .mic, platform: .ios, deviceID: "iphone-1", deviceName: "iPhone", owner: "私",
-                priority: .mic, input: InputDevice(name: "iPhoneのマイク", uid: "iphone-mic", spatial: false)),
+        let micPipeline = try makeSingleLaneSession(
+            prefix: micPrefix, outputDirectory: documents, captureDirectory: captureDirectory(micPrefix),
+            deviceName: "iPhone", input: InputDevice(name: "iPhoneのマイク", uid: "iphone-mic", spatial: false),
             transcriber: DualLiveTranscriber(
                 speech: micSpeech, dictation: micDictation, inputFormat: ScriptedRecognizer.format, tickMS: 10,
                 nowMS: { 0 }),

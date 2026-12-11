@@ -151,4 +151,35 @@ final class FusionServiceTests: XCTestCase {
         XCTAssertEqual(requests[3].context, ["文0。", "文1。", "文2。"], "区切りの後の最初の要求も、直前の発話を文脈に持つ")
         XCTAssertEqual(requests[5].context, ["文0。", "文1。", "文2。", "文3。", "文4。"])
     }
+
+    func testForgottenRequestsAreWithdrawnFromTheQueueAndNeverReachTheModel() async throws {
+        let model = FakeFusionModel(gateOpen: false) { FusionReply(text: $0.primary.text + "。", basis: .speech) }
+        let fusion = FusionService(model: { model })
+        let delivered = DeliveryLog()
+        let held = UUID()
+        let abandoned = [UUID(), UUID()]
+
+        // 1件がmodelの中にいる間に、閉じた収録の要求が2件待ち行列に残る
+        await fusion.submit(
+            id: held, request: FusionRequest(primary: candidate("modelの中")), priority: .mic,
+            deliver: { _ in await delivered.add() })
+        await model.waitForCalls(1)
+        for (index, id) in abandoned.enumerated() {
+            await fusion.submit(
+                id: id, request: FusionRequest(primary: candidate("取り下げる\(index)", start: Int64(index + 1) * 5_000)),
+                priority: .mic, deliver: { _ in await delivered.add() })
+        }
+        await fusion.forget(abandoned)
+        await fusion.submit(
+            id: UUID(), request: FusionRequest(primary: candidate("次の収録", start: 20_000)), priority: .mic,
+            deliver: { _ in await delivered.add() })
+        await model.openGate()
+        await delivered.wait(for: 2)
+        try await Task.sleep(for: .milliseconds(100))
+
+        let asked = await model.requests.map(\.primary.text)
+        XCTAssertEqual(asked, ["modelの中", "次の収録"], "待ち行列にいた取り下げ済みの要求は、modelを呼ばない")
+        let count = await delivered.outcomes.count
+        XCTAssertEqual(count, 2, "取り下げた要求の結果は届かない")
+    }
 }

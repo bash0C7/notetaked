@@ -34,7 +34,7 @@ private func fakeEngines(spy: Spy = Spy(), failTranscribe: (any Error)? = nil) -
 }
 
 
-/// iPhoneの収録後の確定（`StandaloneFinalizer`）。収録は本物の`LiveSessionPipeline`で作り（偽の認識）、
+/// iPhoneの収録後の確定（`StandaloneFinalizer`）。収録は本物の`LiveRecordingSession`で作り（偽の認識）、
 /// 一段目の認識と話者分離は偽のengineで差し替える。Speechの使えないiOSシミュレーターでも走る
 final class FinalizeRecoveryEngineTests: XCTestCase {
     private let owner = "私"
@@ -61,12 +61,10 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         let clock = TestClock()
         let transcriber = DualLiveTranscriber(
             speech: speech, dictation: nil, inputFormat: ScriptedRecognizer.format, tickMS: 10, nowMS: { clock.now })
-        let pipeline = try LiveSessionPipeline(
-            configuration: .init(
-                prefix: prefix, outputDirectory: documents,
-                captureDirectory: captureRoot.appendingPathComponent(prefix, isDirectory: true), source: .mic,
-                platform: .ios, deviceID: "iphone-1", deviceName: "テストのiPhone", owner: owner, input: input),
-            transcriber: transcriber, fusion: FusionService(model: { nil }))
+        let pipeline = try makeSingleLaneSession(
+            prefix: prefix, outputDirectory: documents,
+            captureDirectory: captureRoot.appendingPathComponent(prefix, isDirectory: true), owner: owner,
+            input: input, transcriber: transcriber, fusion: FusionService(model: { nil }))
         try await pipeline.begin()
         for (index, text) in ["いち", "に"].enumerated() {
             await pipeline.feed(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000 + Int64(index) * 1_000)

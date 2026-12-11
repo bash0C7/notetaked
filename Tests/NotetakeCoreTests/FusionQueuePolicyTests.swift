@@ -49,3 +49,18 @@ import Testing
 
     #expect([queue.next(), queue.next(), queue.next()] == [a, b, c])
 }
+
+@Test func withdrawingRemovesOnlyTheWaitingRequestsAndKeepsTheRest() {
+    var queue = FusionQueuePolicy()
+    let a = UUID()
+    let b = UUID()
+    let c = UUID()
+    let gone = UUID()
+    _ = queue.enqueue(a, priority: .watch)
+    _ = queue.enqueue(b, priority: .mic)
+    _ = queue.enqueue(c, priority: .watch)
+
+    #expect(Set(queue.withdraw([b, c, gone])) == [b, c])
+    #expect(queue.next() == a)
+    #expect(queue.next() == nil)
+}

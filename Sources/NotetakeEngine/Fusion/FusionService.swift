@@ -56,9 +56,13 @@ public actor FusionService {
         await worker.submit(id: id, request: request, priority: priority)
     }
 
-    /// 結果を待たなくなった要求を取り下げる。以後その結果が届いても捨てる（modelへ渡した呼び出しは止めない）
-    public func forget(_ ids: some Sequence<UUID>) {
+    /// 結果を待たなくなった要求を取り下げる。待ち行列に残っているものはmodelへ渡さず、
+    /// 以後その結果が届いても捨てる（閉じた収録の要求が、次の収録の合成を遅らせないため。
+    /// modelへ渡った1件は止めない）
+    public func forget(_ ids: some Sequence<UUID>) async {
+        let ids = Array(ids)
         for id in ids { handlers[id] = nil }
+        await worker.withdraw(ids)
     }
 
     /// 収録後の二段目と整形の1件を、ライブが空いている間に実行する。待つ間に取り消されたら`CancellationError`

@@ -77,10 +77,10 @@ public actor WatchRecordingIngest {
         public var prefixTaken: @Sendable (String) -> Bool
         /// 収録のライブ処理を始める。`prefix`は決めたprefix、`chunk`はその収録で最初に届いた小片。
         /// 投げたら`retryLater`にする（認識の資材が無い時など）
-        public var openLive: @Sendable (_ prefix: String, _ chunk: WatchChunkMetadata) async throws -> LiveSessionPipeline
+        public var openLive: @Sendable (_ prefix: String, _ chunk: WatchChunkMetadata) async throws -> LiveRecordingSession
         /// 収録を閉じた時。`pipeline`は止めた後のライブ処理（再起動で失われていればnil）。
         /// 呼び出し側は、合成の残りを待ち終えてから確定を始める
-        public var closed: @Sendable (_ prefix: String, _ pipeline: LiveSessionPipeline?, _ reason: WatchRecordingCloseReason) async -> Void
+        public var closed: @Sendable (_ prefix: String, _ pipeline: LiveRecordingSession?, _ reason: WatchRecordingCloseReason) async -> Void
         public var report: @Sendable (_ token: String, _ outcome: WatchChunkOutcome) -> Void
         /// 本文を含めない診断の文
         public var log: @Sendable (String) -> Void
@@ -100,8 +100,8 @@ public actor WatchRecordingIngest {
             hasPendingChunks: @escaping @Sendable (String) -> Bool = { _ in false },
             lateChunkAppended: @escaping @Sendable (String) async -> Void = { _ in },
             prefixTaken: @escaping @Sendable (String) -> Bool = { _ in false },
-            openLive: @escaping @Sendable (String, WatchChunkMetadata) async throws -> LiveSessionPipeline,
-            closed: @escaping @Sendable (String, LiveSessionPipeline?, WatchRecordingCloseReason) async -> Void = { _, _, _ in },
+            openLive: @escaping @Sendable (String, WatchChunkMetadata) async throws -> LiveRecordingSession,
+            closed: @escaping @Sendable (String, LiveRecordingSession?, WatchRecordingCloseReason) async -> Void = { _, _, _ in },
             report: @escaping @Sendable (String, WatchChunkOutcome) -> Void = { _, _ in },
             log: @escaping @Sendable (String) -> Void = { _ in },
             liveCountChanged: @escaping @Sendable (Int) -> Void = { _ in },
@@ -129,11 +129,11 @@ public actor WatchRecordingIngest {
 
     /// ライブで動いている1回の収録。actorの外へ出ない
     private final class Live {
-        let pipeline: LiveSessionPipeline
+        let pipeline: LiveRecordingSession
         var sequencer: WatchChunkSequencer
         var held: [Int: WatchChunkInput] = [:]
 
-        init(pipeline: LiveSessionPipeline, sequencer: WatchChunkSequencer) {
+        init(pipeline: LiveRecordingSession, sequencer: WatchChunkSequencer) {
             self.pipeline = pipeline
             self.sequencer = sequencer
         }
