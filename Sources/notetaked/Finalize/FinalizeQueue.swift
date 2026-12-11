@@ -60,6 +60,8 @@ actor FinalizeQueue {
     private var states: [String: FinalizeStateEvent] = [:]
     private var retryTimers: [String: Task<Void, Never>] = [:]
     private var worker: Task<Void, Never>?
+    /// 実行中の二段目。userの確定し直しが優先で、その収録の二段目はここから取り消す
+    private var fusionTask: (prefix: String, task: Task<Void, Never>)?
     private var lastProgressPercent: [String: Int] = [:]
     private var lastFusionPercent: [String: Int] = [:]
     private var shuttingDown = false
@@ -86,8 +88,13 @@ actor FinalizeQueue {
         guard !shuttingDown else { return }
         if job.manual {
             retryTimers.removeValue(forKey: job.prefix)?.cancel()
+            // 二段目は所要時間に上限が無いので、userの確定し直しを待たせない。確定し直しの一段目が終われば
+            // 二段目は改めて積まれ、`candidates.jsonl`の済んだ行は引き継がれる
+            pending.removeAll { $0.prefix == job.prefix && $0.fusion }
+            if running?.fusion == true, running?.prefix == job.prefix { fusionTask?.task.cancel() }
         }
-        guard running?.prefix != job.prefix, !pending.contains(where: { $0.prefix == job.prefix }) else {
+        let runningStageTwo = job.manual && running?.fusion == true && running?.prefix == job.prefix
+        guard runningStageTwo || running?.prefix != job.prefix, !pending.contains(where: { $0.prefix == job.prefix }) else {
             if job.manual {
                 await dependencies.emit(.error(ServeMessage.alreadyQueued(prefix: job.prefix)))
             }
@@ -121,6 +128,7 @@ actor FinalizeQueue {
         retryTimers = [:]
         pending = []
         worker?.cancel()
+        fusionTask?.task.cancel()
         await worker?.value
     }
 
@@ -139,7 +147,10 @@ actor FinalizeQueue {
                 let job = pending.remove(at: index)
                 running = job
                 if job.fusion {
-                    await processFusion(job)
+                    let task = Task { await self.processFusion(job) }
+                    fusionTask = (job.prefix, task)
+                    await task.value
+                    fusionTask = nil
                 } else if await process(job), !shuttingDown {
                     // 一段目の確定の後に、二段目を別のjobとして積む（その間に他の収録の一段目を挟める）
                     pending.append(Job(prefix: job.prefix, speakers: nil, fusion: true))
@@ -199,6 +210,11 @@ actor FinalizeQueue {
             guard let result, result.run == run else {
                 throw FinalizeQueueError.resultMismatch(expected: run, actual: result?.run)
             }
+            // 一段目が成功した（`finalize.json`が揃った）ので、新しい回の候補で前回の候補を置き換える。
+            // 取り込みより前に置き換えるのは、取り込みの後に落ちると、置き換えが誰にも再開されないため
+            try CandidatesFile.promote(
+                from: SessionFiles.nextCandidatesURL(prefix: job.prefix, directory: outputDirectory),
+                to: SessionFiles.candidatesURL(prefix: job.prefix, directory: outputDirectory))
             let outcome = try await dependencies.archive.importFinalize(
                 result: result, info: info, prefix: job.prefix, receivedAt: Self.ms(dependencies.now()))
             await report(outcome, prefix: job.prefix)
@@ -238,7 +254,8 @@ actor FinalizeQueue {
             glossary.speakerNames.append(info.owner)
             let outcomes = try await StageTwoFusion.run(
                 candidatesURL: candidatesURL, model: model, glossary: glossary,
-                only: Set(lines.map(\.utterance).filter { texts[$0] != nil }), timeout: dependencies.fusionTimeout
+                only: Set(lines.map(\.utterance).filter { texts[$0] != nil }),
+                startTimes: StageTwoPlan.finalStarts(records: records), timeout: dependencies.fusionTimeout
             ) { [weak self] fraction in
                 Task { await self?.noteFusionProgress(fraction, prefix: prefix) }
             }
@@ -250,6 +267,9 @@ actor FinalizeQueue {
             await dependencies.emit(.log("\(prefix): 合成が終わりました（\(revisions.count)件）"))
             await reportRecovery(prefix)
             await setState(FinalizeStateEvent(prefix: prefix, phase: .finalized, run: run))
+        } catch is CancellationError {
+            // 確定し直しかserveの停止による取り消し。状態は取り消した側が決める（済んだ行は`candidates.jsonl`に残っている）
+            return
         } catch {
             guard !shuttingDown else { return }
             await reportFailure(prefix, "\(prefix): 合成に失敗しました（確定済みの文のまま残します。次の起動で続きから合成します）: \(error)")

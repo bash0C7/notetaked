@@ -41,6 +41,17 @@ public enum CandidatesFile {
         try handle.write(contentsOf: data)
     }
 
+    /// 確定し直しの一段目が書いた候補（`staging`）で、前回の`url`を原子的に置き換える。`staging`が無ければ何もしない
+    /// （前回の取り込みで置き換え済み）。一段目が落ちた時に、前回の候補を失わないため、新しい候補は直接`url`へ書かない
+    @discardableResult
+    public static func promote(from staging: URL, to url: URL) throws -> Bool {
+        guard FileManager.default.fileExists(atPath: staging.path) else { return false }
+        guard rename(staging.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return true
+    }
+
     /// 発話ごとの最新の行を、初めて出た順に返す。ファイルが無ければ空。読めない行は飛ばす
     public static func read(from url: URL) throws -> [CandidatesLine] {
         let data: Data
@@ -81,6 +92,18 @@ public enum StageTwoPlan {
         return texts
     }
 
+    /// 取り込み済みの最新の確定版の発話の開始時刻（壁時計のepoch ms）。mic / systemの音声先頭からのmsは
+    /// sourceごとに原点が違うので、発話を時系列に並べる時はこちらを使う（取り込みが付けた時刻）
+    public static func finalStarts(records: [Record]) -> [UUID: Int64] {
+        let runs = FinalizedRuns(records: records)
+        var starts: [UUID: Int64] = [:]
+        for record in records {
+            guard case .segment(let segment) = record, segment.pass == .final, runs.includes(record) else { continue }
+            starts[segment.id] = segment.start + segment.clockOffsetMS
+        }
+        return starts
+    }
+
     /// L3の改訂を既に書いた発話のid
     public static func revisedIDs(records: [Record]) -> Set<UUID> {
         var ids: Set<UUID> = []
@@ -110,10 +133,15 @@ public enum StageTwoPlan {
     ) -> [CandidatesLine] {
         let active = finalTexts(records: records)
         let revised = revisedIDs(records: records)
+        let settled = settledIDs(records: records)
         return lines.filter { line in
             guard active[line.utterance] != nil else { return false }
             guard let fused = line.fused else { return true }
-            return !revised.contains(line.utterance) || (retryUnavailable && fused.isUnavailable)
+            // 結果が`unavailable`の行は、改訂があれば済み（modelがあれば合成し直す）。それ以外の結果の行は、
+            // `unavailable`でない改訂が`timed.jsonl`に反映されて初めて済み。合成し直しの途中で落ちると、
+            // 結果は`candidates.jsonl`にあり、`timed.jsonl`には前の`unavailable`の改訂だけが残る
+            if fused.isUnavailable { return !revised.contains(line.utterance) || retryUnavailable }
+            return !settled.contains(line.utterance)
         }
     }
 }

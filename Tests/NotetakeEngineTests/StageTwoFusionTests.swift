@@ -184,6 +184,23 @@ final class StageTwoFusionTests: XCTestCase {
         XCTAssertEqual(requests.map(\.context), [[], ["一番目の文。"], ["一番目の文。", "二番目の文。"]])
     }
 
+    func testContextFollowsTheGivenCommonTimesInsteadOfEachSourcesAudioOffsets() async throws {
+        let url = temporaryURL()
+        let (mic, system) = (UUID(), UUID())
+        // 音声先頭からのmsはmicが後（5秒）、systemが先（0秒）だが、共通の時刻ではmicが先
+        try CandidatesFile.write(
+            [line("systemの文", start: 0, id: system), line("micの文", start: 5_000, id: mic)], to: url)
+        let model = FakeFusionModel { FusionReply(text: $0.primary.text + "。", basis: .speech) }
+
+        _ = try await StageTwoFusion.run(
+            candidatesURL: url, model: model, glossary: Glossary(), startTimes: [mic: 1_000, system: 9_000],
+            progress: { _ in })
+
+        let requests = await model.requests
+        XCTAssertEqual(requests.map(\.primary.text), ["micの文", "systemの文"])
+        XCTAssertEqual(requests.last?.context, ["micの文。"])
+    }
+
     func testContextIsCappedAtTheFivePrecedingUtterances() async throws {
         let url = temporaryURL()
         try CandidatesFile.write((0..<8).map { line("文その\($0)です", start: Int64($0) * 5_000) }, to: url)

@@ -164,6 +164,47 @@ private let finalized1 = Record.finalized(FinalizedRecord(run: 1, device: "mac1"
     #expect(final.contains("1番") && !final.contains("別の文"))
 }
 
+@Test func aSuccessfulResultWithOnlyAnUnavailableRevisionRemainsEvenWithoutAModel() {
+    let id = UUID()
+    let records: [Record] = [
+        finalSegment(id, run: 1, text: "a"), finalized1,
+        .revision(RevisionRecord(segment: id, layer: .L3, text: "a", kept: "unavailable")),
+    ]
+    let lines = [line(id, "a", fused: CandidateFusion(text: "a。", basis: "speech"))]
+
+    #expect(StageTwoPlan.remaining(records: records, lines: lines).map(\.utterance) == [id])
+}
+
+@Test func finalStartsAreTheImportedWallClockTimesOfTheActiveRun() {
+    let old = UUID(), current = UUID()
+    let records: [Record] = [
+        finalSegment(old, run: 1, text: "旧"), finalized1, finalSegment(current, run: 2, text: "新"),
+        .finalized(FinalizedRecord(run: 2, device: "mac1", sources: [.mic])),
+    ]
+
+    #expect(StageTwoPlan.finalStarts(records: records) == [current: 0])
+}
+
+@Test func promoteReplacesTheCandidatesAtomicallyAndDoesNothingWithoutAStagedFile() throws {
+    let url = temporaryURL()
+    let staging = temporaryURL()
+    defer {
+        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: staging)
+    }
+    let previous = [line(UUID(), "前回")]
+    let next = [line(UUID(), "今回")]
+    try CandidatesFile.write(previous, to: url)
+
+    #expect(try CandidatesFile.promote(from: staging, to: url) == false)
+    #expect(try CandidatesFile.read(from: url) == previous)
+
+    try CandidatesFile.write(next, to: staging)
+    #expect(try CandidatesFile.promote(from: staging, to: url) == true)
+    #expect(try CandidatesFile.read(from: url) == next)
+    #expect(!FileManager.default.fileExists(atPath: staging.path))
+}
+
 // MARK: - candidateLines
 
 private func run(_ text: String, _ start: Int64, _ end: Int64) -> TranscriptRun {

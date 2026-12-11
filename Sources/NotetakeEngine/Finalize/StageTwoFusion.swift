@@ -14,17 +14,20 @@ public enum StageTwoFusion {
     /// ただし`.kept(.unavailable)`の結果は、modelがあれば合成し直す（modelが無かった時の暫定の結果のため）。
     /// - Parameter model: nilなら（Apple Intelligenceが無効）modelを呼ばず、合成していない行を`.kept(.unavailable)`にする
     /// - Parameter only: 指定すれば、その発話の行だけを扱う（確定し直しで置き換わった古い行を合成しない）
+    /// - Parameter startTimes: 発話の時系列順に使う、発話ごとの共通の時刻。無い発話は候補の`startMS`
+    ///   （sourceごとの音声先頭からのms）で並べる。mic / systemは音声の始点が違うので、呼び出し側が
+    ///   取り込み済みの壁時計の時刻を渡す
     /// - Parameter timeout: 1件ごとのmodelの待ち
     /// - Parameter progress: 結果が出た行の割合（0...1）。済んでいる行は数えない
     public static func run(
         candidatesURL: URL, model: FusionModel?, glossary: Glossary, only: Set<UUID>? = nil,
-        timeout: Duration = .seconds(10), progress: @escaping @Sendable (Double) -> Void
+        startTimes: [UUID: Int64] = [:], timeout: Duration = .seconds(10), progress: @escaping @Sendable (Double) -> Void
     ) async throws -> [UUID: FusionOutcome] {
         let lines = try CandidatesFile.read(from: candidatesURL).filter { only?.contains($0.utterance) ?? true }
         // 文脈は発話の時系列順。2つのsourceの行が混ざっていても、直前の発話を並べられる
-        let ordered = lines.enumerated().sorted {
-            ($0.element.primary.startMS, $0.offset) < ($1.element.primary.startMS, $1.offset)
-        }.map(\.element)
+        func time(_ line: CandidatesLine) -> Int64 { startTimes[line.utterance] ?? line.primary.startMS }
+        let ordered = lines.enumerated().sorted { (time($0.element), $0.offset) < (time($1.element), $1.offset) }
+            .map(\.element)
         let total = ordered.filter { needsFusion($0, model: model) }.count
         var done = 0
         var outcomes: [UUID: FusionOutcome] = [:]

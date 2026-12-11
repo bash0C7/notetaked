@@ -62,7 +62,7 @@ private func engines(phrases: [String]) -> FinalizeEngines {
     let written = try #require(
         try JSONFile.read(FinalizeResult.self, from: CaptureSessionPaths.finalizeResultURL(sessionDirectory: fixture.sessionDirectory)))
     #expect(written == result)
-    let lines = try CandidatesFile.read(from: SessionFiles.candidatesURL(prefix: fixture.prefix, directory: fixture.output))
+    let lines = try CandidatesFile.read(from: SessionFiles.nextCandidatesURL(prefix: fixture.prefix, directory: fixture.output))
     #expect(lines.map(\.utterance) == result.sources.flatMap(\.utterances).map(\.id))
     #expect(lines.count == 2)
     #expect(lines.allSatisfy { $0.fused == nil && $0.secondaries.count == 1 })
@@ -99,7 +99,7 @@ private func engines(phrases: [String]) -> FinalizeEngines {
 
     let final = try String(contentsOf: SessionFiles.finalURL(prefix: fixture.prefix, directory: fixture.output), encoding: .utf8)
     #expect(final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-    #expect(try CandidatesFile.read(from: SessionFiles.candidatesURL(prefix: fixture.prefix, directory: fixture.output)).isEmpty)
+    #expect(try CandidatesFile.read(from: SessionFiles.nextCandidatesURL(prefix: fixture.prefix, directory: fixture.output)).isEmpty)
 }
 
 @Test func withoutSessionJsonTheCandidatesAreWrittenNextToTheRawAudio() async throws {
@@ -112,5 +112,22 @@ private func engines(phrases: [String]) -> FinalizeEngines {
 
     #expect(
         FileManager.default.fileExists(
-            atPath: SessionFiles.candidatesURL(prefix: fixture.prefix, directory: fixture.sessionDirectory).path))
+            atPath: SessionFiles.nextCandidatesURL(prefix: fixture.prefix, directory: fixture.sessionDirectory).path))
+}
+
+@Test func stageOneLeavesThePreviousRunsCandidatesInPlace() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let previous = [
+        CandidatesLine(
+            utterance: UUID(), primary: FusionCandidate(engine: .speech, text: "前回", startMS: 0, endMS: 1_000))
+    ]
+    let current = SessionFiles.candidatesURL(prefix: fixture.prefix, directory: fixture.output)
+    try CandidatesFile.write(previous, to: current)
+
+    _ = try await FinalizeJob.run(
+        sessionDirectory: fixture.sessionDirectory, run: 2, speakers: nil, engines: engines(phrases: ["今回"]),
+        reporter: FinalizeProgressReporter())
+
+    #expect(try CandidatesFile.read(from: current) == previous)
 }
