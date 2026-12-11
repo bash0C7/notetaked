@@ -2,7 +2,7 @@ import NotetakeCore
 import SwiftUI
 
 /// ライブパネルの下部に常時出すステータス領域。
-/// 音量グラフ・判定の文言・iPhoneの受信状況は、すべてAppModelが持つ実データから作る。
+/// 音量グラフ・判定の文言は、すべてAppModelが持つ実データから作る。
 struct StatusArea: View {
     let appModel: AppModel
     let statusText: String
@@ -55,27 +55,11 @@ struct StatusArea: View {
             } else {
                 SystemStoppedRow()
             }
-            PeerRow(
-                connectedNames: appModel.connectedPeerNames,
-                lastSeg: PeerSegSummary.latest(Array(appModel.lastPeerSeg.values), platform: .ios),
-                message: appModel.peerIndicator,
-                nowMS: nowMS)
-            if let watch = watchRowInput() {
-                WatchRow(snapshot: watch.snapshot, lastSeg: watch.lastSeg, nowMS: nowMS)
-            }
             FooterRow(statusText: statusText, clamshellClosed: appModel.clamshellClosed)
         }
         .font(.callout)
         .padding(.horizontal)
         .padding(.vertical, 8)
-    }
-
-    /// Watch行の材料。Watchのsegもsnapshotも一度も無ければnil（行を出さない）
-    private func watchRowInput() -> (snapshot: WatchStatusSnapshot?, lastSeg: PeerSegSummary?)? {
-        let snapshot = appModel.watchStatuses.values.max { $0.updatedAtMS < $1.updatedAtMS }
-        let lastSeg = PeerSegSummary.latest(Array(appModel.lastPeerSeg.values), platform: .watchos)
-        if snapshot == nil, lastSeg == nil { return nil }
-        return (snapshot, lastSeg)
     }
 }
 
@@ -205,122 +189,6 @@ private struct SystemStoppedRow: View {
                 .frame(width: 48, alignment: .leading)
             Text("停止中（収録中のみ表示します）")
                 .foregroundStyle(.secondary)
-        }
-    }
-}
-
-/// iPhoneの接続と最終受信の行
-private struct PeerRow: View {
-    let connectedNames: [String]
-    let lastSeg: PeerSegSummary?
-    let message: IndicatorMessage?
-    let nowMS: Int64
-
-    private var connectionText: String {
-        connectedNames.isEmpty ? "未接続" : connectedNames.joined(separator: "/")
-    }
-
-    private var lastSegText: String {
-        "最終受信 \(StatusClockText.text(atMS: lastSeg?.receivedAt))"
-    }
-
-    /// 取り込み先。診断の要なので、第1行から外して省略されない専用の行に出す
-    private var outcomeLine: String {
-        guard let seg = lastSeg else { return "" }
-        return Self.outcomeText(seg.outcome)
-    }
-
-    fileprivate static func outcomeText(_ outcome: PeerSegOutcome) -> String {
-        switch outcome {
-        case .current: return "今の収録に入りました"
-        case .other: return "別の収録に追記しました"
-        case .orphan: return "どの収録にも入らず orphans.jsonl へ"
-        case .peerRecording: return "端末の収録に入りました"
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
-                Text("iPhone")
-                    .foregroundStyle(.secondary)
-                    .frame(width: 48, alignment: .leading)
-                Text(connectionText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Text(lastSegText)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            Text(outcomeLine)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(height: 16, alignment: .leading)
-                .padding(.leading, 56)
-            Text(message?.text ?? "")
-                .foregroundStyle(Color.orange)
-                .lineLimit(1)
-                .frame(height: 16, alignment: .leading)
-                .padding(.leading, 56)
-        }
-    }
-}
-
-/// Watch（iPhone経由）の行。色と文言は`WatchStatusJudge`。`watch_status`が来ない間は`peerSeg`だけで出す
-private struct WatchRow: View {
-    let snapshot: WatchStatusSnapshot?
-    let lastSeg: PeerSegSummary?
-    let nowMS: Int64
-
-    private var message: IndicatorMessage {
-        WatchStatusJudge.judge(snapshot, nowMS: nowMS)
-    }
-
-    /// 最終受信。snapshotの小片の受信時刻を優先し、無ければ`peerSeg`の受信時刻
-    private var lastReceivedText: String {
-        "最終受信 \(StatusClockText.text(atMS: snapshot?.lastChunkReceivedAtMS ?? lastSeg?.receivedAt))"
-    }
-
-    private var batteryText: String? {
-        snapshot?.batteryLevel.map { "電池 \(Int(($0 * 100).rounded()))%" }
-    }
-
-    private var outcomeLine: String {
-        lastSeg.map { PeerRow.outcomeText($0.outcome) } ?? ""
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
-                Text("Watch")
-                    .foregroundStyle(.secondary)
-                    .frame(width: 48, alignment: .leading)
-                Text("（iPhone経由）")
-                    .lineLimit(1)
-                Text(lastReceivedText)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                if let batteryText {
-                    Text(batteryText)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            .lineLimit(1)
-            Text(outcomeLine)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(height: 16, alignment: .leading)
-                .padding(.leading, 56)
-            Text(message.text)
-                .foregroundStyle(message.severity.color)
-                .lineLimit(1)
-                .frame(height: 16, alignment: .leading)
-                .padding(.leading, 56)
         }
     }
 }

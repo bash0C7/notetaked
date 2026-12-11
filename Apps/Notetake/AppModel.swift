@@ -12,7 +12,6 @@ final class AppModel {
         static let outputDirectory = "outputDirectory"
         static let ownerName = "ownerName"
         static let rotationIntervalHours = "rotationIntervalHours"
-        static let pairingCode = "pairingCode"
         static let preferredInputDeviceUID = "preferredInputDeviceUID"
     }
 
@@ -53,15 +52,6 @@ final class AppModel {
         }
     }
 
-    /// iPhoneアプリがMacを発見してペアリングする際に入力する6桁コード。変更のたびに永続化し、
-    /// daemonが起動済みなら即座に`.pairCode`で伝える（daemon側は準備でき次第これを扱う）。
-    var pairingCode: String {
-        didSet {
-            UserDefaults.standard.set(pairingCode, forKey: DefaultsKey.pairingCode)
-            client?.send(.pairCode(pairingCode))
-        }
-    }
-
     var daemonRunning = false
     var isRecording = false
     var prefix: String?
@@ -92,15 +82,6 @@ final class AppModel {
     var lastFinishedPrefix: String?
     /// `notetaked polish`の子processが実行中かどうか。多重起動防止。
     var isPolishing = false
-    /// 接続中のiPhone等のpeer（device id → 表示名）。`.peer(connected: false)`で削除する。
-    var connectedPeers: [String: String] = [:]
-    /// device idごとの、iPhoneから直近に受信したsegの情報。収録をまたいでも、切断されても消さない
-    var lastPeerSeg: [String: PeerSegSummary] = [:]
-    /// device idごとの、iPhoneが中継したWatchの状態。`watch_status`が来るたびに置き換える
-    private(set) var watchStatuses: [String: WatchStatusSnapshot] = [:]
-
-    /// 一度でもiPhone等のpeerが接続したか。切断の警告（`peerIndicator`）の前提。戻さない
-    private(set) var wasPeerConnected = false
     /// 蓋が閉じているか。ライブwindowが開いている間、1秒ごとに更新する
     private(set) var clamshellClosed = false
     /// `capture-actual.json`の`updated`（epoch ms）。ライブwindowが開いている間、1秒ごとに更新する
@@ -184,13 +165,6 @@ final class AppModel {
                 defaults.double(forKey: DefaultsKey.rotationIntervalHours)
             )
         }
-        if let existingCode = defaults.string(forKey: DefaultsKey.pairingCode), !existingCode.isEmpty {
-            pairingCode = existingCode
-        } else {
-            let generated = Self.generatePairingCode()
-            defaults.set(generated, forKey: DefaultsKey.pairingCode)
-            pairingCode = generated
-        }
         if let executableURL = Bundle.main.executableURL?
             .deletingLastPathComponent()
             .appendingPathComponent("notetaked")
@@ -239,15 +213,6 @@ final class AppModel {
                 }
             }
         }
-    }
-
-    private static func generatePairingCode() -> String {
-        String(format: "%06d", Int.random(in: 0...999_999))
-    }
-
-    /// 現在接続中のpeer名（表示用に安定した順序でソート済み）。
-    var connectedPeerNames: [String] {
-        connectedPeers.values.sorted()
     }
 
     private func persistOutputDirectory() {
@@ -359,7 +324,6 @@ final class AppModel {
             client = newClient
             daemonRunning = true
             daemonStartedAt = Date()
-            newClient.send(.pairCode(pairingCode))
             AppErrorRules.serveStarted(&errorBook, nowMS: Self.currentMS())
         } catch {
             errorBook.set(
@@ -400,7 +364,6 @@ final class AppModel {
         levelReader = nil
         prefix = nil
         captureStatuses = []
-        connectedPeers = [:]
         finalizeStates = [:]
         clearRotation()
     }
@@ -632,20 +595,15 @@ final class AppModel {
             zeroSilenceIsAnomaly: source == .mic))
     }
 
-    /// このMacが取り込んだ発話のうち、指定sourceの最新の終了時刻。iPhone由来の発話は数えない
+    /// このMacが取り込んだ発話のうち、指定sourceの最新の終了時刻
     func lastTextAtMS(for source: Source) -> Int64? {
-        utterances.filter { $0.source == source && $0.platform == .mac }.map(\.end).max()
+        utterances.filter { $0.source == source }.map(\.end).max()
     }
 
     /// daemonの更新が止まっていれば赤。daemonが動いていない間は判定しない
     func daemonIndicator(nowMS: Int64) -> IndicatorMessage? {
         guard daemonRunning else { return nil }
         return IndicatorJudge.judgeDaemon(lastUpdatedMS: captureActualUpdatedMS, nowMS: nowMS)
-    }
-
-    /// iPhoneとの接続が一度つながってから切れたら黄
-    var peerIndicator: IndicatorMessage? {
-        IndicatorJudge.judgePeer(wasConnected: wasPeerConnected, connected: !connectedPeers.isEmpty)
     }
 
     /// ライブwindowが開いている間だけ、蓋とdaemonの更新時刻を1秒ごとに読み直す
@@ -757,10 +715,6 @@ final class AppModel {
     func openOutputFolder() {
         guard let outputDirectory else { return }
         NSWorkspace.shared.open(outputDirectory)
-    }
-
-    func regeneratePairingCode() {
-        pairingCode = Self.generatePairingCode()
     }
 
     /// 直前に完了した収録（`lastFinishedPrefix`）の`timed.jsonl`を`notetaked polish`にかけ、
@@ -915,18 +869,6 @@ final class AppModel {
         case .log(let message):
             lastLog = message
             ServeLog.write("log: \(message)")
-        case .peer(let device, let deviceName, let connected):
-            if connected {
-                wasPeerConnected = true
-                connectedPeers[device] = deviceName
-            } else {
-                connectedPeers.removeValue(forKey: device)
-            }
-        case .peerSeg(let device, let deviceName, let receivedAt, let outcome, let platform):
-            lastPeerSeg[device] = PeerSegSummary(
-                device: device, deviceName: deviceName, receivedAt: receivedAt, outcome: outcome, platform: platform)
-        case .watchStatus(let snapshot):
-            watchStatuses[snapshot.device] = snapshot
         case .inputReset:
             preferredInputDeviceUID = nil
         case .finalizeState(let state):

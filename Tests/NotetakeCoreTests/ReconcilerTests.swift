@@ -57,40 +57,31 @@ private func seg(
     #expect(r.utterances.count == 2)
 }
 
-@Test func differentDevicesOverlappingSimilarMerge() {
+@Test func segmentsOfDifferentDevicesAtTheSameTimeStaySeparateUtterances() {
     var r = Reconciler()
     let macID = UUID()
-    r.apply(seg(id: macID, device: "mac1", source: .mic, start: 0, end: 3000, text: "明日の会議は十時からです", confidence: 0.8))
-    let result = r.apply(seg(device: "iphone1", source: .mic, start: 200, end: 3100, text: "明日の会議は10時からです", confidence: 0.9))
-    #expect(result.count == 1)
-    #expect(result[0].text == "明日の会議は10時からです")
-    #expect(result[0].start == 0)
-    #expect(result[0].end == 3100)
-    #expect(result[0].id == macID)
-    #expect(result[0].sources.count == 2)
-}
-
-@Test func systemBeatsMicOnEqualConfidence() {
-    var r = Reconciler()
-    r.apply(seg(device: "mac1", owner: "リモート", source: .system, start: 0, end: 3000, text: "こんにちは", confidence: 0.8))
-    let result = r.apply(seg(device: "iphone1", owner: "小芝", source: .mic, start: 0, end: 3000, text: "こんにちは", confidence: 0.8))
-    #expect(result.count == 1)
-    #expect(result[0].text == "こんにちは")
-    #expect(result[0].speaker == "リモート")
-}
-
-@Test func nonOverlappingStaySeparate() {
-    var r = Reconciler()
-    r.apply(seg(device: "mac1", start: 0, end: 3000, text: "こんにちは"))
-    r.apply(seg(device: "iphone1", start: 5000, end: 8000, text: "こんにちは"))
+    let iphoneID = UUID()
+    let first = r.apply(seg(id: macID, device: "mac1", start: 0, end: 3000, text: "明日の会議は十時からです", confidence: 0.8))
+    let second = r.apply(seg(id: iphoneID, device: "iphone1", start: 200, end: 3100, text: "明日の会議は10時からです", confidence: 0.9))
+    #expect(first.map(\.id) == [macID])
+    #expect(second.map(\.id) == [iphoneID])
     #expect(r.utterances.count == 2)
+    #expect(r.utterances.map(\.text) == ["明日の会議は十時からです", "明日の会議は10時からです"])
+    #expect(r.utterances.allSatisfy { $0.sources.count == 1 && $0.devices.count == 1 })
 }
 
-@Test func dissimilarTextStaysSeparate() {
-    var r = Reconciler()
-    r.apply(seg(device: "mac1", start: 0, end: 3000, text: "明日の会議は十時からです"))
-    r.apply(seg(device: "iphone1", start: 0, end: 3000, text: "資料を送っておきますね"))
-    #expect(r.utterances.count == 2)
+@Test func sessionRecordWrittenWithPeerFieldsStillFolds() throws {
+    let line = #"{"t":"session","id":"p-watch","started":5,"owner":"山田","origin":"peer","peer_device":"watch1","peer_session":"123"}"#
+    let record = try JSONDecoder().decode(Record.self, from: Data(line.utf8))
+    guard case .session(let session) = record else { Issue.record("not a session record"); return }
+    #expect(session.peerDevice == "watch1")
+    #expect(session.peerSession == "123")
+
+    let utterances = Reconciler.fold([
+        record,
+        seg(device: "watch1", source: .watch, platform: .watchos, start: 0, end: 1000, text: "こんにちは"),
+    ])
+    #expect(utterances.count == 1)
 }
 
 @Test func clockOffsetApplied() {
@@ -98,17 +89,6 @@ private func seg(
     let result = r.apply(seg(device: "mac1", start: 1000, end: 2000, text: "こんにちは", offset: -1000))
     #expect(result[0].start == 0)
     #expect(r.utterances[0].start == 0)
-}
-
-@Test func lateSegmentUpsertsExistingUtterance() {
-    var r = Reconciler()
-    let firstResult = r.apply(seg(device: "mac1", source: .mic, start: 0, end: 3000, text: "明日の会議は十時からです", confidence: 0.7))
-    let u = firstResult[0]
-    let secondResult = r.apply(seg(device: "iphone1", source: .mic, start: 200, end: 3100, text: "明日の会議は10時からです", confidence: 0.95))
-    #expect(secondResult.count == 1)
-    #expect(secondResult[0].id == u.id)
-    #expect(secondResult[0].text == "明日の会議は10時からです")
-    #expect(r.utterances.count == 1)
 }
 
 @Test func speakerNameRenamesLabel() {
@@ -146,49 +126,6 @@ private func seg(
     #expect(r.utterances[0].start == 1000)
 }
 
-@Test func toleranceMergeWithinGapButNotBeyond() {
-    var withinTolerance = Reconciler()
-    withinTolerance.apply(seg(device: "mac1", start: 0, end: 3000, text: "明日の会議は十時からです"))
-    let merged = withinTolerance.apply(seg(device: "iphone1", start: 2000, end: 5000, text: "明日の会議は十時からです"))
-    #expect(merged.count == 1)
-    #expect(withinTolerance.utterances.count == 1)
-    #expect(merged[0].start == 0)
-    #expect(merged[0].end == 5000)
-
-    var beyondTolerance = Reconciler()
-    beyondTolerance.apply(seg(device: "mac1", start: 0, end: 3000, text: "明日の会議は十時からです"))
-    beyondTolerance.apply(seg(device: "iphone1", start: 3600, end: 6600, text: "明日の会議は十時からです"))
-    #expect(beyondTolerance.utterances.count == 2)
-}
-
-@Test func mergesIntoCandidateWithLargestOverlap() {
-    var r = Reconciler()
-    let macID = UUID()
-    let iphoneID = UUID()
-    r.apply(seg(id: macID, device: "mac1", start: 0, end: 3000, text: "明日の会議は十時からです"))
-    r.apply(seg(id: iphoneID, device: "iphone1", start: 3200, end: 6200, text: "明日の会議は十時からです"))
-    #expect(r.utterances.count == 2)
-
-    let result = r.apply(
-        seg(device: "watch1", source: .watch, start: 1000, end: 5000, text: "明日の会議は10時からです"))
-    #expect(result.count == 1)
-    #expect(result[0].id == macID)
-    #expect(r.utterances.count == 2)
-    #expect(r.utterances.first { $0.id == iphoneID }?.sources.count == 1)
-}
-
-@Test func losingSegmentStillSuppliesSpeakerID() {
-    var r = Reconciler()
-    r.apply(seg(device: "mac1", source: .mic, start: 0, end: 3000, text: "明日の会議は十時からです", confidence: 0.9))
-    let result = r.apply(
-        seg(
-            device: "iphone1", source: .mic, start: 200, end: 3100, text: "明日の会議は10時からです",
-            confidence: 0.1, global: "話者1"))
-    #expect(result.count == 1)
-    #expect(result[0].text == "明日の会議は十時からです")
-    #expect(result[0].speakerID == "話者1")
-}
-
 @Test func foldEqualsSequentialApply() {
     let macID = UUID()
     let records: [Record] = [
@@ -218,47 +155,12 @@ private func seg(
     #expect(out[0].direction == d)
 }
 
-@Test func mergeKeepsDirectionFromSpatialSegmentEvenWhenTextComesFromOther() {
-    var r = Reconciler()
-    let d = Direction(azimuthDeg: 90, confidence: 0.9)
-    r.apply(seg(device: "ip", platform: .ios, start: 0, end: 1000, text: "こんにちは", confidence: 0.5,
-                input: InputDevice(name: "iPhone マイク", uid: "m", spatial: true), direction: d))
-    let out = r.apply(seg(device: "mac", start: 100, end: 1100, text: "こんにちは。", confidence: 0.9))
-    #expect(out[0].text == "こんにちは。")
-    #expect(out[0].input == "MacBook Airのマイク")
-    #expect(out[0].platform == .mac)
-    #expect(out[0].direction == d)
-}
-
-@Test func mergePrefersHigherConfidenceDirection() {
-    var r = Reconciler()
-    let weak = Direction(azimuthDeg: 10, confidence: 0.3)
-    let strong = Direction(azimuthDeg: 200, confidence: 0.8)
-    r.apply(seg(device: "a", platform: .ios, start: 0, end: 1000, text: "こんにちは",
-                input: InputDevice(name: "a", uid: "a", spatial: true), direction: weak))
-    let out = r.apply(seg(device: "b", platform: .ios, start: 0, end: 1000, text: "こんにちは",
-                          input: InputDevice(name: "b", uid: "b", spatial: true), direction: strong))
-    #expect(out[0].direction == strong)
-}
-
 @Test func speakerlessSegmentShowsTheOwnerEvenAfterASpeakerOnTheSameDevice() {
     var r = Reconciler()
     r.apply(seg(device: "mac1", owner: "山田", start: 0, end: 1000, text: "うん", global: "g2"))
     let out = r.apply(seg(device: "mac1", owner: "山田", start: 1500, end: 2500, text: "連絡きたの"))
     #expect(out[0].speakerID == nil)
     #expect(out[0].speaker == "山田")
-}
-
-@Test func locationLabelFollowsHighestLevelSegNotTextWinner() {
-    var r = Reconciler()
-    r.apply(seg(device: "ip", platform: .ios, start: 0, end: 1000, text: "こんにちは", confidence: 0.9, levelDBFS: -10))
-    let out = r.apply(seg(device: "mac", start: 100, end: 1100, text: "こんにちは。", confidence: 0.95, levelDBFS: -30))
-    // 本文はconfidenceの高いmac側（現状のtextWins仕様のまま）
-    #expect(out[0].text == "こんにちは。")
-    #expect(out[0].platform == .mac)
-    // 場所ラベルはlevel_dbfsが高い(=話者に近い)ip側
-    #expect(out[0].locationPlatform == .ios)
-    #expect(LocationLabel.text(for: out[0]) == "iPhone")
 }
 
 @Test func restoreFoldsRecordsAndFindsTheLastSeqOfTheDevice() {

@@ -25,9 +25,9 @@ struct LivePanelView: View {
         return formatter
     }()
 
-    /// mic → system → watchの順で並べたvolatile行。
+    /// mic → systemの順で並べたvolatile行。
     private var orderedVolatile: [(source: Source, text: String)] {
-        [Source.mic, .system, .watch].compactMap { source in
+        [Source.mic, .system].compactMap { source in
             appModel.volatile[source].map { (source, $0) }
         }
     }
@@ -110,9 +110,6 @@ struct LivePanelView: View {
         }
         if let inputName = appModel.inputName {
             text += " 入力: \(inputName)（空間: \(appModel.inputSpatial == true ? "対応" : "非対応")）"
-        }
-        if !appModel.connectedPeers.isEmpty {
-            text += " 接続: " + appModel.connectedPeerNames.joined(separator: "/")
         }
         return text
     }

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Reconcilerが生成する統合済み発話。同一の発話に属する複数device由来segを1件へまとめたもの。
+/// Reconcilerが生成する発話。1つのsegが1件の発話になる。
 public struct Utterance: Codable, Sendable, Equatable, Identifiable {
     public var id: UUID            // 最初に受け取ったsegのid（安定）
     public var start: Int64        // 正規化後 epoch ms

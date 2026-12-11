@@ -1,4 +1,5 @@
-/// 収録の出どころ。peerは、Macが収録していない時間に届いたWatch・iPhoneの発話を、端末とsessionごとにまとめた収録
+/// 収録の出どころ。peerは、Macへ届いたWatch・iPhoneの発話をまとめていた従来の収録。
+/// 今は書かないが、既存の`timed.jsonl`を読めるよう残す
 public enum SessionOrigin: String, Codable, Sendable {
     case mac, peer
 }
@@ -9,6 +10,7 @@ public struct SessionRecord: Codable, Sendable, Equatable {
     public var owner: String
     /// 無ければmac
     public var origin: SessionOrigin?
+    /// 読むだけ。今は書かない
     public var peerDevice: String?    // key: peer_device
     public var peerSession: String?   // key: peer_session
 

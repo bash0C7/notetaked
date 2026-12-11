@@ -21,10 +21,6 @@ import Testing
             == "{\"cmd\":\"refinalize\",\"prefix\":\"p\"}"
     )
     #expect(try Command.rotate.encodedLine() == "{\"cmd\":\"rotate\"}")
-    #expect(
-        try Command.pairCode("123456").encodedLine()
-            == "{\"cmd\":\"pair_code\",\"code\":\"123456\"}"
-    )
 }
 
 @Test func commandRoundTrip() throws {
@@ -36,7 +32,6 @@ import Testing
         .refinalize(prefix: "p", speakers: nil),
         .refinalize(prefix: "p", speakers: 2),
         .rotate,
-        .pairCode("123456"),
         .quit,
     ]
     for command in commands {
@@ -74,15 +69,9 @@ import Testing
     let volatileEvent = Event.volatile(source: .mic, text: "…")
     let errorEvent = Event.error("something failed")
     let logEvent = Event.log("started recording")
-    let peerEvent = Event.peer(device: "iphone-1", deviceName: "bash iPhone", connected: true)
     let inputResetEvent = Event.inputReset
-    let peerSegEvent = Event.peerSeg(
-        device: "iphone-1", deviceName: "bash iPhone", receivedAt: 1_792_000_000_000, outcome: .current)
 
-    let events: [Event] = [
-        statusEvent, utteranceEvent, volatileEvent, errorEvent, logEvent, peerEvent, inputResetEvent,
-        peerSegEvent,
-    ]
+    let events: [Event] = [statusEvent, utteranceEvent, volatileEvent, errorEvent, logEvent, inputResetEvent]
     for event in events {
         let line = try event.encodedLine()
         #expect(try Event.decode(line: line) == event)
@@ -93,29 +82,14 @@ import Testing
     #expect(utteranceLine.contains("\"ev\":\"utterance\""))
 }
 
-@Test func peerEventExactString() throws {
-    let event = Event.peer(device: "iphone-1", deviceName: "bash iPhone", connected: true)
-    #expect(
-        try event.encodedLine()
-            == "{\"connected\":true,\"device\":\"iphone-1\",\"device_name\":\"bash iPhone\",\"ev\":\"peer\"}"
-    )
-}
-
-@Test func peerSegEventExactString() throws {
-    let event = Event.peerSeg(
-        device: "iphone-1", deviceName: "bash iPhone", receivedAt: 1_792_000_000_000, outcome: .orphan)
-    #expect(
-        try event.encodedLine()
-            == "{\"device\":\"iphone-1\",\"device_name\":\"bash iPhone\",\"ev\":\"peer_seg\",\"outcome\":\"orphan\",\"received_at\":1792000000000}"
-    )
-}
-
-@Test func peerSegEventRoundTrips() throws {
-    for outcome in [PeerSegOutcome.current, .other, .orphan] {
-        let event = Event.peerSeg(
-            device: "iphone-1", deviceName: "bash iPhone", receivedAt: 1_792_000_000_000, outcome: outcome)
-        let line = try event.encodedLine()
-        #expect(try JSONDecoder().decode(Event.self, from: Data(line.utf8)) == event)
+@Test func retiredPeerMessagesAreUnknown() {
+    #expect(throws: ControlError.unknownCommand("pair_code")) {
+        try Command.decode(line: #"{"cmd":"pair_code","code":"123456"}"#)
+    }
+    for ev in ["peer", "peer_seg", "watch_status"] {
+        #expect(throws: ControlError.unknownEvent(ev)) {
+            try Event.decode(line: "{\"ev\":\"\(ev)\"}")
+        }
     }
 }
 
@@ -216,47 +190,4 @@ import Testing
     for event in events {
         #expect(try event.encodedLine(atMS: 5).contains("\"t\":5"))
     }
-}
-
-// MARK: - platform / peer_recording / watch_status
-
-@Test func peerSegWithPlatformRoundTrips() throws {
-    let event = Event.peerSeg(
-        device: "w", deviceName: "n", receivedAt: 1, outcome: .current, platform: .watchos)
-    let line = try event.encodedLine()
-    #expect(line.contains("\"platform\":\"watchos\""))
-    #expect(try Event.decode(line: line) == event)
-}
-
-@Test func peerSegWithoutPlatformDecodesAsNil() throws {
-    let line = #"{"device":"w","device_name":"n","ev":"peer_seg","outcome":"orphan","received_at":1}"#
-    #expect(try Event.decode(line: line) == .peerSeg(device: "w", deviceName: "n", receivedAt: 1, outcome: .orphan))
-}
-
-@Test func peerSegWithoutPlatformOmitsTheKey() throws {
-    let line = try Event.peerSeg(device: "w", deviceName: "n", receivedAt: 1, outcome: .current).encodedLine()
-    #expect(!line.contains("\"platform\""))
-}
-
-@Test func peerRecordingOutcomeRoundTrips() throws {
-    let event = Event.peerSeg(device: "w", deviceName: "n", receivedAt: 1, outcome: .peerRecording)
-    let line = try event.encodedLine()
-    #expect(line.contains("\"peer_recording\""))
-    #expect(try Event.decode(line: line) == event)
-}
-
-private func watchStatusSample() -> WatchStatusSnapshot {
-    WatchStatusSnapshot(device: "d", deviceName: "n", state: .stopped, updatedAtMS: 7)
-}
-
-@Test func watchStatusEventRoundTrips() throws {
-    let event = Event.watchStatus(watchStatusSample())
-    let line = try event.encodedLine()
-    #expect(line.contains("\"ev\":\"watch_status\""))
-    #expect(try Event.decode(line: line) == event)
-}
-
-@Test func watchStatusEventWithSentTimeStillDecodes() throws {
-    let event = Event.watchStatus(watchStatusSample())
-    #expect(try Event.decode(line: event.encodedLine(atMS: 123)) == event)
 }

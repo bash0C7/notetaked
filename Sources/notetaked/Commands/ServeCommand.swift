@@ -31,11 +31,6 @@ struct Serve: AsyncParsableCommand {
     var startImmediately = false
 
     @Option(
-        name: .customLong("pair-code"),
-        help: "6-digit pairing code: starts the iPhone/Watch peer listener on launch")
-    var pairCode: String?
-
-    @Option(
         name: .customLong("input-device"),
         help: "Pin mic input to this device UID if connected (optional; falls back to OS default)")
     var inputDeviceUID: String?
@@ -101,10 +96,6 @@ struct Serve: AsyncParsableCommand {
 
         await session.resumeIfRecording()
         await session.recoverFinalizations()
-
-        if let pairCode {
-            await session.handle(.pairCode(pairCode))
-        }
 
         let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
         sigintSource.setEventHandler {

@@ -12,7 +12,7 @@ description: Notetake.app（メニューバーapp + daemon）を起動し、メ�
 - 停止: `scripts/ntmenu.sh "終了"`
 
 ## メニューバーの操作
-- 項目一覧（状態行・「次の区切り」・「接続: …」・`rotated`ログを含む）: `scripts/ntmenu.sh --list`
+- 項目一覧（状態行・「次の区切り」・`rotated`ログを含む）: `scripts/ntmenu.sh --list`
 - 収録中は、項目一覧にsourceごとの取り込みの状態（`マイク: 取り込み中`、`system音声: 再開待ち（理由）`など）が出る
 - クリック: `scripts/ntmenu.sh "収録開始"` / `"収録停止"` / `"収録を区切る"` / `"直前の収録を整形"` / `"設定…"` / `"ライブパネルを開く"`
 

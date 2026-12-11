@@ -3,7 +3,7 @@ import Foundation
 import NotetakeCore
 
 /// serveの収録の状態（出力ファイル、Reconciler、ライブの文字起こし、capture-daemonの状態）を持ち、
-/// stdinのコマンド、文字起こしの結果、peerからの受信が競合しないよう1つのactorへ直列化する
+/// stdinのコマンドと文字起こしの結果が競合しないよう1つのactorへ直列化する
 @available(macOS 26, iOS 26, *)
 actor ServeSession {
     enum SourceOption: String {
@@ -33,16 +33,6 @@ actor ServeSession {
         let owner: String
         let transcription: LiveTranscription
         let outputs: AsyncStream<LiveTranscription.Output>
-    }
-
-    /// peer接続1本ぶんの状態（hello情報・clock offset・ping往復管理）
-    private struct PeerState {
-        var hello: HelloMessage?
-        var offsetSamples: [ClockOffsetSample] = []
-        var pingID: Int = 0
-        var pingSent: [Int: Int64] = [:]
-        /// 接続直後の即時5回 + 以後60秒ごとのping送信を担うTask。切断時にcancelする
-        var pingTask: Task<Void, Never>?
     }
 
     private let outputDirectory: URL
@@ -75,15 +65,6 @@ actor ServeSession {
     private var micInput: InputDevice?
     private var captureWatchTask: Task<Void, Never>?
 
-    // MARK: - peer (iPhone/Watch)
-
-    private var peerListener: PeerListener?
-    private var peerStates: [PeerConnectionID: PeerState] = [:]
-    /// device単位の受信済み最大seq（`ReceivedCursor`のin-memory mirror）
-    private var receivedCursors: [String: Int] = [:]
-    private let receivedCursorStore = ReceivedCursor.default()
-    /// 進行中の収録で既にDeviceRecordを書いたdevice id集合。新しいprefixで開始するたびリセットする
-    private var recordedPeerDevices: Set<String> = []
     /// keyを付けて伝えたエラーと、回復の時に送る`resolved`の判断。keyの対応はCoreの`ServeOperation`が持つ
     private var errors = ServeErrorReporter()
 
@@ -168,8 +149,6 @@ actor ServeSession {
             await refinalize(prefix: prefix, speakers: speakers)
         case .rotate:
             await rotate()
-        case .pairCode(let code):
-            await setPairingCode(code)
         case .quit:
             await quit()
         }
@@ -274,7 +253,6 @@ actor ServeSession {
         self.seq = seq
         recording = true
         lastPrefix = prefix
-        recordedPeerDevices = []
         if !keepingCapture {
             captureStatuses = []
             micInput = nil
@@ -558,240 +536,11 @@ actor ServeSession {
         if recording {
             await stop()
         }
-        if let peerListener {
-            for state in peerStates.values {
-                state.pingTask?.cancel()
-            }
-            peerStates.removeAll()
-            await peerListener.stop()
-            self.peerListener = nil
-        }
         await finalizer.shutdown()
     }
 
     private static func ms(_ date: Date) -> Int64 {
         Int64((date.timeIntervalSince1970 * 1000).rounded())
-    }
-
-    // MARK: - peer: pairing / listener lifecycle
-
-    /// `Command.pairCode`から呼ばれる。既存listenerがあれば止めてから、渡されたpairing codeで
-    /// 新しいlistenerを起動し直す（appが「再生成」でcodeを変えた場合の再起動を兼ねる）
-    private func setPairingCode(_ code: String) async {
-        if let peerListener {
-            for state in peerStates.values {
-                state.pingTask?.cancel()
-            }
-            peerStates.removeAll()
-            await peerListener.stop()
-            self.peerListener = nil
-        }
-
-        let listener = PeerListener(
-            pairingCode: code,
-            serviceName: device.name,
-            onMessage: { [weak self] connectionID, message in
-                await self?.handlePeer(message, from: connectionID)
-            },
-            onDisconnect: { [weak self] connectionID in
-                await self?.handlePeerDisconnect(connectionID)
-            }
-        )
-        do {
-            try await listener.start()
-            peerListener = listener
-            await recovered(.startPeerListener)
-            await control.send(.log("peer listener started"))
-        } catch {
-            await fail(.startPeerListener, "failed to start peer listener: \(error)")
-        }
-    }
-
-    // MARK: - peer: message handling
-
-    private func handlePeer(_ message: PeerMessage, from connectionID: PeerConnectionID) async {
-        switch message {
-        case .hello(let hello):
-            await handleHello(hello, from: connectionID)
-        case .pong(let pingID, let t0, let t1, let t2):
-            await handlePong(pingID: pingID, t0: t0, t1: t1, t2: t2, from: connectionID)
-        case .seg(let segment):
-            await handleSeg(segment, from: connectionID)
-        case .watchStatus(let snapshot):
-            await control.send(.watchStatus(snapshot))
-        case .helloAck, .ping, .ack:
-            // Macはserver側でこれらは送るだけなので、届いても無視する
-            break
-        }
-    }
-
-    private func handlePeerDisconnect(_ connectionID: PeerConnectionID) async {
-        guard let state = peerStates[connectionID] else { return }
-        state.pingTask?.cancel()
-        peerStates[connectionID] = nil
-        if let hello = state.hello {
-            await control.send(
-                .peer(device: hello.device, deviceName: hello.deviceName, connected: false))
-        }
-    }
-
-    private func handleHello(_ hello: HelloMessage, from connectionID: PeerConnectionID) async {
-        // 同じ接続へのhello再送（通常は無いはず）でping Taskを孤立させないよう、
-        // 既存stateがあれば先にcancelしてから作り直す
-        peerStates[connectionID]?.pingTask?.cancel()
-        peerStates[connectionID] = PeerState(hello: hello)
-
-        let now = Int64((Date().timeIntervalSince1970 * 1000).rounded())
-        let accepted = hello.protocolVersion == HelloMessage.currentProtocolVersion
-        let reason: String? =
-            accepted ? nil : "unsupported protocol_version \(hello.protocolVersion)"
-        guard let peerListener else { return }
-        await peerListener.send(
-            .helloAck(HelloAckMessage(serverTimeMS: now, accepted: accepted, reason: reason)),
-            to: connectionID)
-
-        await control.send(
-            .peer(device: hello.device, deviceName: hello.deviceName, connected: true))
-
-        guard accepted else { return }
-
-        for _ in 1...5 {
-            await sendNextPing(to: connectionID)
-        }
-        let task = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(60))
-                if Task.isCancelled { return }
-                await self?.sendNextPing(to: connectionID)
-            }
-        }
-        // 5回のimmediate ping送信中に切断されて既にstateが消えている場合、taskを
-        // どこにも保持せず孤立させないようcancelする
-        if peerStates[connectionID] != nil {
-            peerStates[connectionID]?.pingTask = task
-        } else {
-            task.cancel()
-        }
-    }
-
-    private func sendNextPing(to connectionID: PeerConnectionID) async {
-        guard peerStates[connectionID] != nil, let peerListener else { return }
-        peerStates[connectionID]!.pingID += 1
-        let pingID = peerStates[connectionID]!.pingID
-        let t0 = Int64((Date().timeIntervalSince1970 * 1000).rounded())
-        peerStates[connectionID]!.pingSent[pingID] = t0
-        await peerListener.send(.ping(id: pingID, t0: t0), to: connectionID)
-    }
-
-    private func handlePong(
-        pingID: Int, t0: Int64, t1: Int64, t2: Int64, from connectionID: PeerConnectionID
-    ) async {
-        guard var state = peerStates[connectionID] else { return }
-        // 実際にこちらから送ったpingへの応答かを確認する（一致しなければ捨てる）
-        guard state.pingSent.removeValue(forKey: pingID) != nil else {
-            peerStates[connectionID] = state
-            return
-        }
-
-        let t3 = Int64((Date().timeIntervalSince1970 * 1000).rounded())
-        state.offsetSamples.append(ClockOffset.sample(t0: t0, t1: t1, t2: t2, t3: t3))
-        peerStates[connectionID] = state
-
-        guard let best = ClockOffset.best(state.offsetSamples), let hello = state.hello else {
-            return
-        }
-        guard recording, !recordedPeerDevices.contains(hello.device) else { return }
-
-        let record = DeviceRecord(
-            device: hello.device, deviceName: hello.deviceName, owner: hello.owner,
-            platform: hello.platform, offsetMS: best.offsetMS)
-        do {
-            try await archive.appendLive(.device(record))
-            recordedPeerDevices.insert(hello.device)
-            await recovered(.appendLive)
-        } catch {
-            await fail(.appendLive, "failed to append device record: \(error)")
-        }
-    }
-
-    // MARK: - peer: seg / ack / routing
-
-    private func handleSeg(_ segment: Segment, from connectionID: PeerConnectionID) async {
-        guard let peerListener else { return }
-
-        let cursor = cursorValue(for: segment.device)
-        guard segment.seq > cursor else {
-            // 既に受信済み: 破棄するがackはし直す（iPhone側が再送を止められるように）
-            await peerListener.send(.ack(seq: segment.seq), to: connectionID)
-            return
-        }
-
-        var seg = segment
-        let bestOffsetMS = peerStates[connectionID].flatMap { ClockOffset.best($0.offsetSamples)?.offsetMS }
-        seg.clockOffsetMS = ClockOffset.segmentOffsetMS(fromRemoteOffset: bestOffsetMS ?? 0)
-        let receivedAt = Int64((Date().timeIntervalSince1970 * 1000).rounded())
-        seg.receivedAt = receivedAt
-
-        let normalizedStart = seg.start + seg.clockOffsetMS
-        let matchedPrefix = SessionMatcher.match(
-            segmentStartMS: normalizedStart, sessions: await archive.sessions(in: outputDirectory))
-
-        let outcome: PeerSegOutcome
-        if let matchedPrefix, recording, matchedPrefix == currentPrefix {
-            outcome = .current
-            do {
-                try await archive.appendLive(.segment(seg))
-                for utterance in reconciler.apply(.segment(seg)) {
-                    await control.send(.utterance(utterance))
-                }
-                await recovered(.appendLive)
-            } catch {
-                await fail(.appendLive, "failed to append peer segment: \(error)")
-            }
-        } else if let matchedPrefix {
-            outcome = .other
-            do {
-                try await archive.appendAndRender([.segment(seg)], prefix: matchedPrefix, in: outputDirectory)
-                await recovered(.appendPeerOther)
-                await control.send(.log("appended peer seg to \(matchedPrefix), final.md regenerated"))
-            } catch {
-                await fail(.appendPeerOther, "failed to append peer seg to \(matchedPrefix): \(error)")
-            }
-        } else {
-            outcome = .orphan
-            do {
-                try await archive.appendOrphan(seg, in: outputDirectory)
-                await recovered(.appendOrphan)
-                await control.send(
-                    .log("no matching session for peer seg from \(seg.device), appended to orphans.jsonl"))
-            } catch {
-                await fail(.appendOrphan, "failed to append orphan seg: \(error)")
-            }
-        }
-
-        // appendが失敗してもsegは受信済みなので、受信自体はアプリへ伝える
-        await control.send(
-            .peerSeg(device: seg.device, deviceName: seg.deviceName, receivedAt: receivedAt, outcome: outcome,
-                platform: seg.platform))
-
-        updateCursor(device: seg.device, seq: seg.seq)
-        await peerListener.send(.ack(seq: seg.seq), to: connectionID)
-    }
-
-    private func cursorValue(for device: String) -> Int {
-        if let cached = receivedCursors[device] {
-            return cached
-        }
-        let loaded = receivedCursorStore.load(device: device)
-        receivedCursors[device] = loaded
-        return loaded
-    }
-
-    private func updateCursor(device: String, seq: Int) {
-        let current = receivedCursors[device] ?? 0
-        guard seq > current else { return }
-        receivedCursors[device] = seq
-        try? receivedCursorStore.save(device: device, seq: seq)
     }
 }
 #endif

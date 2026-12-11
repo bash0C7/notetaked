@@ -21,15 +21,8 @@ public actor SessionArchive {
         public var skipped: Bool
     }
 
-    private struct CachedSpan {
-        var modified: Date
-        var size: Int
-        var span: SessionSpan?
-    }
-
     private let timeZone: TimeZone
     private var current: (store: SessionStore, directory: URL)?
-    private var spanCache: [URL: CachedSpan] = [:]
 
     public init(timeZone: TimeZone = .current) {
         self.timeZone = timeZone
@@ -89,18 +82,6 @@ public actor SessionArchive {
         try AtomicFile.write(
             Data(SessionTranscript.markdown(timedText: text, timeZone: timeZone).utf8),
             to: SessionFiles.finalURL(prefix: prefix, directory: directory))
-    }
-
-    /// 収録中でない収録へ記録を足し、`final.md`を作り直す。遅れて届いたpeerの発話に使う
-    public func appendAndRender(_ records: [Record], prefix: String, in directory: URL) throws {
-        guard prefix != currentPrefix else { throw SessionArchiveError.recording(prefix) }
-        try TimedFile.append(records, to: SessionFiles.timedURL(prefix: prefix, directory: directory))
-        try renderFinal(prefix: prefix, in: directory)
-    }
-
-    /// どの収録にも入らない発話を`orphans.jsonl`へ足す
-    public func appendOrphan(_ segment: Segment, in directory: URL) throws {
-        try TimedFile.append([.segment(segment)], to: directory.appendingPathComponent("orphans.jsonl"))
     }
 
     // MARK: - 確定処理
@@ -189,71 +170,5 @@ public actor SessionArchive {
         try edited.file.write(to: speakersURL)
         try renderFinal(prefix: prefix, in: directory)
         return FinalizedEvent(prefix: prefix, run: run, speakers: edited.file.speakers.map(SpeakerSummary.init))
-    }
-
-    // MARK: - 収録の一覧
-
-    /// 出力ディレクトリの`*.timed.jsonl`から収録の一覧を作る。更新時刻とサイズが変わったファイルだけ読み直す。
-    /// 収録中の収録は`endMS`をnilにする
-    public func sessions(in directory: URL) -> [SessionSpan] {
-        let suffix = ".timed.jsonl"
-        let urls =
-            (try? FileManager.default.contentsOfDirectory(
-                at: directory, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? []
-        var spans: [SessionSpan] = []
-        var seen: Set<URL> = []
-        for url in urls where url.lastPathComponent.hasSuffix(suffix) {
-            seen.insert(url)
-            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            let modified = values?.contentModificationDate ?? .distantPast
-            let size = values?.fileSize ?? 0
-            if let cached = spanCache[url], cached.modified == modified, cached.size == size {
-                if let span = cached.span { spans.append(span) }
-                continue
-            }
-            let prefix = String(url.lastPathComponent.dropLast(suffix.count))
-            let span = (try? Data(contentsOf: url)).flatMap {
-                SessionSpanReader.span(prefix: prefix, records: SessionTranscript.records(timedText: String(decoding: $0, as: UTF8.self)))
-            }
-            spanCache[url] = CachedSpan(modified: modified, size: size, span: span)
-            if let span { spans.append(span) }
-        }
-        spanCache = spanCache.filter { seen.contains($0.key) }
-        if let currentPrefix, let index = spans.firstIndex(where: { $0.prefix == currentPrefix }) {
-            spans[index].endMS = nil
-        }
-        return spans.sorted { $0.startMS < $1.startMS }
-    }
-}
-
-public enum SessionSpanReader {
-    /// 先頭の`session`の記録の`started`が開始。終了は`session_end`の`ended`で、無い収録（従来の収録と、
-    /// 終了の記録を書く前に止まった収録）はMacの発話（`platform == .mac`）の`end + clock_offset_ms`の最大値、
-    /// それも無ければ開始。追記されたpeerの発話では伸ばさない（伸ばすと、終端の+5秒以内に届くpeerのsegが
-    /// 次のsegの照合を伸ばし続ける）。peerの収録は、peerの発話の最大値。
-    /// `session`の記録が無ければnil
-    public static func span(prefix: String, records: [Record]) -> SessionSpan? {
-        guard
-            let session = records.lazy.compactMap({ record -> SessionRecord? in
-                if case .session(let session) = record { return session }
-                return nil
-            }).first
-        else { return nil }
-        let origin = session.origin ?? .mac
-        let ended = records.compactMap { record -> Int64? in
-            if case .sessionEnd(let end) = record { return end.ended }
-            return nil
-        }.max()
-        let segmentEnd = records.compactMap { record -> Int64? in
-            guard case .segment(let segment) = record, origin == .peer || segment.platform == .mac else { return nil }
-            return segment.end + segment.clockOffsetMS
-        }.max()
-        var peerKey: String?
-        if origin == .peer, let device = session.peerDevice, let peerSession = session.peerSession {
-            peerKey = "\(device)/\(peerSession)"
-        }
-        return SessionSpan(
-            prefix: prefix, startMS: session.started, endMS: ended ?? segmentEnd ?? session.started,
-            origin: origin, peerKey: peerKey)
     }
 }
