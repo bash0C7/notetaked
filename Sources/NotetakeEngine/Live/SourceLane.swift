@@ -321,7 +321,9 @@ public actor SourceLane {
             report("ライブの文字起こしで生音声を読めません: \(error)")
             return
         }
-        // 書き手はsampleより先にそのanchorを書くため、sampleを読んだ後にmetaを読めば時刻が揃う。
+        // 書き手（capture-daemon）はsampleを書いてから、そのanchorを書く。sampleを読んだ後にmetaを読むので、
+        // 読んだ最新のsampleのanchorは、次の読みまで揃わないことがある。発話の確定は認識の遅れの後に出るので、
+        // 通常は間に合う（間に合わなければ、基準点が無い発話としてlogで落とす）。
         // metaを読めなくても、読んだsampleは文字起こしへ渡す
         do {
             for line in try tailMeta.readNew() {

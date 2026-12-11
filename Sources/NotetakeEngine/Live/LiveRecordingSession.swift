@@ -231,9 +231,11 @@ public actor LiveRecordingSession {
 
     /// 収録を閉じる。各laneの文字起こしの残りを出し切って`session_end`を1度だけ書き、その時点の発話で`final.md`を書く。
     /// 合成の残りは待たない（止める操作の応答を遅らせないため）。残りは裏で上限まで待ち、届いた分を閉じた収録へ足す
-    /// （待ち終えるのは`settled()`）。2回目以降は何もしない
-    public func stop() async {
-        guard phase == .recording else { return }
+    /// （待ち終えるのは`settled()`）。2回目以降は何もしない。
+    /// `session_end`・`final.md`を書けなければ、その失敗を返す（`events`へも`.error`で流す）
+    @discardableResult
+    public func stop() async -> LiveFailure? {
+        guard phase == .recording else { return nil }
         phase = .stopping
         await withTaskGroup(of: Void.self) { group in
             for lane in lanes { group.addTask { await lane.stop() } }
@@ -244,12 +246,16 @@ public actor LiveRecordingSession {
         consumer = nil
         // 閉じた後の状態へ先に移す。`endCurrent`の待ちの間に届く結果が、書けない収録中の入口へ入らないようにする
         phase = .closed
+        var endFailure: LiveFailure?
         do {
             try await archive.endCurrent(endedMS: Self.ms(configuration.now()))
         } catch {
-            fail(.endRecording, "収録の終了を書けません: \(error)")
+            let failure = LiveFailure(operation: .endRecording, message: "収録の終了を書けません: \(error)")
+            fail(failure.operation, failure.message)
+            endFailure = failure
         }
         drainTask = Task { await self.drainFusion() }
+        return endFailure
     }
 
     /// 開始した収録を、`session_end`を書かずに打ち切る（アプリの終了など）。以後`events`は閉じる

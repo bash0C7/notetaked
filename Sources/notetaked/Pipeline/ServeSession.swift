@@ -47,6 +47,8 @@ actor ServeSession {
         let lanes: [SourceLane]
         let glossary: Glossary
         let restored: (reconciler: Reconciler, lastSeq: Int)?
+        /// serveの再起動で引き継いだ収録
+        let resuming: Bool
     }
 
     private struct PreparedRecording {
@@ -65,7 +67,6 @@ actor ServeSession {
 
     private let archive: SessionArchive
     private let finalizer: FinalizeQueue
-    /// 収録中の収録のprefix。収録していなければnil
     /// 収録中の収録のprefix。収録していなければnil。停止・区切りの指示を受けた時点で、閉じ終える前に外す
     private var currentPrefix: String?
     private var recording = false
@@ -123,22 +124,26 @@ actor ServeSession {
         }
         await recovered(.desiredState)
         guard let recording = desired?.recording else { return }
-        let records: [Record]
+        let records: [Record]?
         do {
-            // 電源断などで壊れたbyteがあっても、読める行で引き継ぐ
-            records = try await archive.readRecords(prefix: recording.prefix, in: outputDirectory)
+            // 電源断などで壊れたbyteがあっても、読める行で引き継ぐ。`timed.jsonl`がまだ無ければ（`ServeResume`）nil
+            let archive = self.archive
+            let prefix = recording.prefix
+            let directory = outputDirectory
+            records = try await ServeResume.records { try await archive.readRecords(prefix: prefix, in: directory) }
             try restoreSessionInfoIfMissing(sessionDirectory: URL(fileURLWithPath: recording.directory))
         } catch {
             await fail(.startRecording, "failed to resume \(recording.prefix): \(error)")
             await writeDesiredStopped()
             return
         }
-        let restored = Reconciler.restore(from: records, device: device.id)
+        // 収録の記録が無い収録は、まだ何も文字起こしをしていないので、生音声を先頭から読んで新しく始める
+        let restored = records.map { Reconciler.restore(from: $0, device: device.id) }
         // 失敗は`prepareRecording`が伝え、望む状態を停止へ戻す。"resumed"のlogは、ライブ処理が始まってから出る
         guard
             let prepared = await prepareRecording(
-                prefix: recording.prefix, sessionDirectory: URL(fileURLWithPath: recording.directory), startAtEnd: true,
-                keepingCapture: false, restored: restored)
+                prefix: recording.prefix, sessionDirectory: URL(fileURLWithPath: recording.directory),
+                startAtEnd: restored != nil, keepingCapture: false, restored: restored, resuming: true)
         else { return }
         await scheduleBegin(prepared)
     }
@@ -240,7 +245,7 @@ actor ServeSession {
     /// 画面が新しい収録の始まりを知らないまま、その発話を表示から落とす（受け取りは`scheduleBegin`の後に始まる）
     private func prepareRecording(
         prefix: String, sessionDirectory: URL, startAtEnd: Bool, keepingCapture: Bool,
-        restored: (reconciler: Reconciler, lastSeq: Int)?
+        restored: (reconciler: Reconciler, lastSeq: Int)?, resuming: Bool = false
     ) async -> PreparedRecording? {
         let glossary = liveConfig.glossary()
         let lanes: [SourceLane]
@@ -252,7 +257,7 @@ actor ServeSession {
             await writeDesiredStopped()
             return nil
         }
-        pending[prefix] = PendingLive(lanes: lanes, glossary: glossary, restored: restored)
+        pending[prefix] = PendingLive(lanes: lanes, glossary: glossary, restored: restored, resuming: resuming)
         currentPrefix = prefix
         recording = true
         lastPrefix = prefix
@@ -324,7 +329,8 @@ actor ServeSession {
         }
         if material.restored == nil {
             await recovered(.appendLive)
-        } else {
+        }
+        if material.resuming {
             await control.send(.log("resumed \(prefix)"))
         }
         await recovered(.startRecording)
@@ -347,15 +353,13 @@ actor ServeSession {
     }
 
     private func handle(_ event: LiveRecordingEvent, prefix: String) async {
-        switch ServeLiveBridge.action(for: event) {
+        switch ServeLiveBridge.action(for: event, prefix: prefix, currentPrefix: currentPrefix) {
         case .send(let event):
             await control.send(event)
         case .fail(let operation, let message):
             await fail(operation, message)
         case .recovered(let operation):
             await recovered(operation)
-        case .reportFinalizeFailure(let message):
-            await finalizer.reportFailure(prefix, message)
         case nil:
             break
         }
@@ -535,7 +539,10 @@ actor ServeSession {
         // 始められなかった収録は、閉じるものが無い
         guard let run = runs.removeValue(forKey: prefix) else { return }
         closing[prefix] = run.consumer
-        await run.session.stop()
+        // 収録を閉じる時の失敗は、確定の順番待ちへ入れる前に伝える（確定が先に終わっても、後から失敗で上書きされない）
+        if let failure = await run.session.stop() {
+            await finalizer.reportFailure(prefix, failure.message)
+        }
         // 終えた収録のprocessの失敗は、収録とともに意味を失う。残すと、直す手段の無い表示が続く
         for operation in ServeOperation.clearedWhenRecordingStops(sources: sourceOption.sources.map(\.source)) {
             await recovered(operation)

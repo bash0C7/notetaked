@@ -388,6 +388,13 @@ final class LiveRecordingSessionTests: XCTestCase {
         XCTAssertTrue(lateArrived)
         let events = await rig.log.events
         XCTAssertEqual(Self.layers(of: events), [.L1, .L2])
+        let utterances = events.compactMap { event -> Utterance? in
+            if case .utterance(let u) = event { u } else { nil }
+        }
+        let l2 = try XCTUnwrap(utterances.last)
+        XCTAssertEqual(l2.id, utterances.first?.id, "送り直すのは同じidの発話")
+        XCTAssertEqual(l2.text, "最後の発話。")
+        XCTAssertEqual(l2.l1Text, "最後の発話", "直す前のL1の文を持つ")
     }
 
     func testRotatingOnOneSharedArchiveKeepsEachRecordingsLateResultInItsOwnFile() async throws {

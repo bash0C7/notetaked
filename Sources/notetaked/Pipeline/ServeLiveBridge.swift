@@ -11,23 +11,24 @@ enum ServeLiveAction: Equatable {
     case fail(ServeOperation, String)
     /// そのkeyのエラーが治った
     case recovered(ServeOperation)
-    /// 収録を閉じる時の`session_end`・`final.md`を書けなかった。確定の失敗として（`final.<prefix>`のkeyで）伝える
-    case reportFinalizeFailure(String)
 }
 
 enum ServeLiveBridge {
-    static func action(for event: LiveRecordingEvent) -> ServeLiveAction? {
+    /// `prefix`は出来事を出した収録、`currentPrefix`は今の収録中の収録。
+    /// 閉じた（または区切りで入れ替わった）収録の暫定文（L0）は、新しい収録の表示へ送らない。
+    /// 画面は旧収録の確定した発話を弾くので、暫定文を消す機会が無く、残り続ける
+    static func action(for event: LiveRecordingEvent, prefix: String, currentPrefix: String?) -> ServeLiveAction? {
         switch event {
         case .volatile(let source, let text):
+            guard prefix == currentPrefix else { return nil }
             return .send(.volatile(source: source, text: text))
         case .utterance(let utterance):
             return .send(.utterance(utterance))
         case .log(let message):
             return .send(.log(message))
         case .error(let failure):
-            if failure.operation == .endRecording {
-                return .reportFinalizeFailure(failure.message)
-            }
+            // 収録を閉じる時の失敗は、`LiveRecordingSession.stop()`の戻りで確定の失敗として伝える（順序を保つため）
+            if failure.operation == .endRecording { return nil }
             // keyの対応が無い失敗（生音声はdaemonが書くので、serveには出ない）も、握りつぶさずlogへ出す
             guard let operation = failure.operation.serveOperation else { return .send(.log(failure.message)) }
             return .fail(operation, failure.message)
