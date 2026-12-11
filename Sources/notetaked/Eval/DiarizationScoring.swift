@@ -4,23 +4,23 @@ import NotetakeCore
 
 /// 話者分離の採点。`DiarizationDER`（FluidAudio。NIST md-eval / pyannoteと同じ定義の、10msごとの
 /// 誤り率で、話者の対応はHungarian法で最適に付ける）を、`SpeakerTurn`と正解のRTTMへ繋ぐ
-public enum DiarizationScoring {
-    public struct Score: Sendable, Equatable {
+enum DiarizationScoring {
+    struct Score: Sendable, Equatable {
         /// (取りこぼし + 誤検出 + 取り違え) / 正解の発話の総時間
-        public var der: Double
-        public var missSeconds: Double
-        public var falseAlarmSeconds: Double
-        public var confusionSeconds: Double
+        var der: Double
+        var missSeconds: Double
+        var falseAlarmSeconds: Double
+        var confusionSeconds: Double
         /// 推定した話者の数（区間のある話者）
-        public var estimatedSpeakers: Int
-        public var referenceSpeakers: Int
+        var estimatedSpeakers: Int
+        var referenceSpeakers: Int
     }
 
     /// 正解の区間の境界の前後それぞれ0.25秒を採点から外す（NIST md-evalの`-c 0.25`）
-    public static let collarSeconds = 0.25
+    static let collarSeconds = 0.25
 
     /// collarは境界の前後それぞれの幅（秒）。FluidAudioの`collar`は両側の合計の幅なので2倍にして渡す
-    public static func score(
+    static func score(
         reference: [SpeakerTurn], hypothesis: [SpeakerTurn], collar: Double = collarSeconds
     ) -> Score {
         func segments(_ turns: [SpeakerTurn]) -> [DERSpeakerSegment] {

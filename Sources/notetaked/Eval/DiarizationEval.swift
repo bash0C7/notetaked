@@ -2,23 +2,24 @@
 import CoreML
 import Foundation
 import NotetakeCore
+import NotetakeEngine
 
 /// 評価する話者分離の1設定。`spec`の書式は`<kind>[:<key>=<value>,...]`（例は`offline:threshold=0.8,speakers=ref`）。
 /// `kind`はFluidAudioの既定の調整値から始め、`default`は今の既定、`baseline`は改修前の既定から始める。
 /// keyは`threshold` / `givenThreshold` / `fa` / `minSeg` / `minOn` / `minOff` / `onset` / `offset` / `speakers`（`ref`は正解の人数を渡す）
-public struct DiarizationVariant: Sendable, Equatable {
-    public var kind: DiarizerKind
-    public var tuning: DiarizerTuning
+struct DiarizationVariant: Sendable, Equatable {
+    var kind: DiarizerKind
+    var tuning: DiarizerTuning
     /// 正解の話者数を`speakers`として渡すか
-    public var givesSpeakerCount: Bool
+    var givesSpeakerCount: Bool
 
-    public init(kind: DiarizerKind, tuning: DiarizerTuning, givesSpeakerCount: Bool = false) {
+    init(kind: DiarizerKind, tuning: DiarizerTuning, givesSpeakerCount: Bool = false) {
         self.kind = kind
         self.tuning = tuning
         self.givesSpeakerCount = givesSpeakerCount
     }
 
-    public var label: String {
+    var label: String {
         let base = DiarizerTuning.fluidAudioDefault
         var parts: [String] = []
         func add<T: Equatable & CustomStringConvertible>(_ key: String, _ value: T, _ other: T) {
@@ -36,7 +37,7 @@ public struct DiarizationVariant: Sendable, Equatable {
         return parts.isEmpty ? kind.rawValue : "\(kind.rawValue):\(parts.joined(separator: ","))"
     }
 
-    public init?(spec: String) {
+    init?(spec: String) {
         let halves = spec.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
         guard let first = halves.first else { return nil }
         let start: DiarizationVariant
@@ -74,17 +75,17 @@ public struct DiarizationVariant: Sendable, Equatable {
     }
 }
 
-public enum DiarizationEval {
+enum DiarizationEval {
     /// 改修前の既定（FluidAudioの既定のoffline）
-    public static let baseline = DiarizationVariant(kind: .offline, tuning: .fluidAudioDefault)
+    static let baseline = DiarizationVariant(kind: .offline, tuning: .fluidAudioDefault)
 
     /// 現在の既定
-    public static var current: DiarizationVariant {
+    static var current: DiarizationVariant {
         DiarizationVariant(kind: OfflineSpeakerDiarization.defaultKind, tuning: OfflineSpeakerDiarization.defaultTuning(for: OfflineSpeakerDiarization.defaultKind))
     }
 
     /// 比較用の設定の全部（`notetaked eval --diarize-grid`）
-    public static let grid: [DiarizationVariant] = [
+    static let grid: [DiarizationVariant] = [
         "baseline", "baseline:speakers=ref", "offline:threshold=0.4", "offline:threshold=0.8",
         "offline:minSeg=0.5", "offline:minOn=0.3", "offline:minOff=0.3",
         // 旧い既定の距離（0.6）でFaを振る。過統合は直るが、過分割が残る
@@ -104,18 +105,18 @@ public enum DiarizationEval {
         "lseend", "lseend:minOn=0.3", "lseend:minOff=0.5", "lseend:onset=0.3,offset=0.3", "lseend:onset=0.7,offset=0.7",
     ].compactMap(DiarizationVariant.init(spec:))
 
-    public struct Result: Sendable {
-        public var score: DiarizationScoring.Score
-        public var audioSeconds: Double
+    struct Result: Sendable {
+        var score: DiarizationScoring.Score
+        var audioSeconds: Double
         /// 方式のmodelの準備を含む、`run`の壁時計
-        public var elapsedSeconds: Double
-        public var turns: [SpeakerTurn]
+        var elapsedSeconds: Double
+        var turns: [SpeakerTurn]
         /// 実時間の何倍で処理したか
-        public var realtimeFactor: Double { audioSeconds / max(elapsedSeconds, 0.001) }
+        var realtimeFactor: Double { audioSeconds / max(elapsedSeconds, 0.001) }
     }
 
     /// WAVを16kHz monoのFloat32の生音声（headerなし）へ直して返す。後始末は呼び出し側
-    public static func writeRawPCM(wav: URL) throws -> (url: URL, seconds: Double) {
+    static func writeRawPCM(wav: URL) throws -> (url: URL, seconds: Double) {
         let file = try AVAudioFile(forReading: wav)
         guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))
         else { throw CocoaError(.fileReadUnknown) }
@@ -128,7 +129,7 @@ public enum DiarizationEval {
         return (url, Double(samples.count) / Double(CapturePCM.sampleRate))
     }
 
-    public static func evaluate(
+    static func evaluate(
         variant: DiarizationVariant, wav: URL, reference: [SpeakerTurn],
         computeUnits: MLComputeUnits = OfflineSpeakerDiarization.defaultComputeUnits
     ) async throws -> Result {

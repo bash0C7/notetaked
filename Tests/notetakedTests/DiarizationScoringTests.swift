@@ -1,7 +1,8 @@
 import NotetakeCore
+import NotetakeEngine
 import XCTest
 
-@testable import NotetakeEngine
+@testable import notetaked
 
 final class DiarizationScoringTests: XCTestCase {
     private let rttm = """

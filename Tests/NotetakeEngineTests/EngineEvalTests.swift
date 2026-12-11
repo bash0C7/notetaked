@@ -1,44 +1,7 @@
-import FluidAudio
 import NotetakeCore
 import XCTest
 
 @testable import NotetakeEngine
-
-private final class EvalBundleToken {}
-
-/// 話者分離を、全fixtureで測った値を`EVAL`の行に出す（既定の調整値。Speechは使わないのでiOSシミュレーターでも回る）。
-/// 値の判定は`DiarizationEvalTests`が持つ。ここは`docs/eval/2026-12-11-after.md`に書く値を出すだけ
-final class EngineDiarizationEvalTests: XCTestCase {
-    private static let fixtures = [
-        "conv-2-alternate", "conv-2-long", "conv-3-backchannel", "conv-4-meeting", "conv-3-holdout", "mono-long", "mono-varied",
-    ]
-
-    func testPrintsTheDefaultDiarizationOfEveryFixture() async throws {
-        #if SWIFT_PACKAGE
-        let bundle = Bundle.module
-        #else
-        let bundle = Bundle(for: EvalBundleToken.self)
-        #endif
-        for name in Self.fixtures {
-            let wav = try XCTUnwrap(bundle.url(forResource: name, withExtension: "wav", subdirectory: "Fixtures/eval"))
-            let rttm = try XCTUnwrap(bundle.url(forResource: name, withExtension: "rttm", subdirectory: "Fixtures/eval"))
-            let reference = RTTM.parse(try String(contentsOf: rttm, encoding: .utf8))
-            let result: DiarizationEval.Result
-            do {
-                result = try await DiarizationEval.evaluate(variant: DiarizationEval.current, wav: wav, reference: reference)
-            } catch let error as DownloadError {
-                throw XCTSkip("話者分離のmodelを取得できない環境: \(error)")
-            } catch let error as URLError {
-                throw XCTSkip("話者分離のmodelを取得できない環境: \(error)")
-            }
-            print(
-                "EVAL diarize fixture=\(name) der=\(String(format: "%.4f", result.score.der)) "
-                    + "speakers=\(result.score.estimatedSpeakers)/\(result.score.referenceSpeakers) "
-                    + "audio_s=\(String(format: "%.1f", result.audioSeconds)) elapsed_s=\(String(format: "%.2f", result.elapsedSeconds)) "
-                    + "x_realtime=\(String(format: "%.1f", result.realtimeFactor))")
-        }
-    }
-}
 
 #if canImport(FoundationModels)
 

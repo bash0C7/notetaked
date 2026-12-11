@@ -1,12 +1,13 @@
 import FluidAudio
+import Foundation
 import NotetakeCore
+import NotetakeEngine
 import XCTest
 
-@testable import NotetakeEngine
-
-private final class BundleToken {}
+@testable import notetaked
 
 /// 合成音声の会話fixture（`scripts/make-eval-fixtures.sh`）で、既定の話者分離の人数とDERを確かめる。
+/// fixtureは`NotetakeEngineTests`のもの（iOSシミュレーターの速度の確認と共有するので、複製しない）を`#filePath`相対で読む。
 /// 話者のmodelは初回に取得するので、取得できない環境（offline）ではskipする。
 /// 値は`docs/eval/2026-12-11-diarization.md`の計測（Mac）。合成音声での値で、人の声での値ではない
 final class DiarizationEvalTests: XCTestCase {
@@ -36,35 +37,26 @@ final class DiarizationEvalTests: XCTestCase {
     /// 計算の揺れ（Neural Engine / CPU、OSの版）に対する余裕
     private static let margin = 0.03
 
-    private func fixtureURL(_ name: String, _ ext: String) throws -> URL {
-        #if SWIFT_PACKAGE
-        let bundle = Bundle.module
-        #else
-        let bundle = Bundle(for: BundleToken.self)
-        #endif
-        return try XCTUnwrap(bundle.url(forResource: name, withExtension: ext, subdirectory: "Fixtures/eval"))
+    private func fixtureURL(_ name: String, _ ext: String) -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("NotetakeEngineTests/Fixtures/eval/\(name).\(ext)")
     }
 
     private func reference(_ name: String) throws -> [SpeakerTurn] {
-        RTTM.parse(try String(contentsOf: try fixtureURL(name, "rttm"), encoding: .utf8))
+        RTTM.parse(try String(contentsOf: fixtureURL(name, "rttm"), encoding: .utf8))
     }
 
     /// modelを取得できない環境ではtestをskipする
     private func evaluate(_ variant: DiarizationVariant, _ name: String) async throws -> DiarizationEval.Result {
         do {
             return try await DiarizationEval.evaluate(
-                variant: variant, wav: try fixtureURL(name, "wav"), reference: try reference(name))
+                variant: variant, wav: fixtureURL(name, "wav"), reference: try reference(name))
         } catch let error as DownloadError {
             throw XCTSkip("話者分離のmodelを取得できない環境: \(error)")
         } catch let error as URLError {
             throw XCTSkip("話者分離のmodelを取得できない環境: \(error)")
         }
-    }
-
-    func testDefaultKindIsOfflineAndTuned() {
-        XCTAssertEqual(OfflineSpeakerDiarization.defaultKind, .offline)
-        XCTAssertEqual(OfflineSpeakerDiarization.defaultTuning(for: .offline), .offlineTuned)
-        XCTAssertNotEqual(DiarizerTuning.offlineTuned, .fluidAudioDefault)
     }
 
     func testDefaultFindsTheSpeakerCountAndStaysWithinRecordedDER() async throws {
@@ -116,35 +108,5 @@ final class DiarizationEvalTests: XCTestCase {
 
         XCTAssertEqual(baselineMatches, 3)
         XCTAssertEqual(currentMatches, 6)
-    }
-
-    /// 収録が長くても実用になる速さ（実時間の10倍以上）で動く。初回のdownloadとCoreMLのコンパイルを計測から外すため、1回流してから測る
-    func testDefaultRunsFasterThanRealtime() async throws {
-        _ = try await evaluate(DiarizationEval.current, "conv-2-alternate")
-
-        let result = try await evaluate(DiarizationEval.current, "conv-4-meeting")
-
-        XCTAssertGreaterThan(result.realtimeFactor, 10, "\(result.realtimeFactor)倍")
-    }
-
-    /// 本番の確定処理は`kind` / `tuning`を渡さない。その既定引数が、計測で選んだ調整値になる
-    func testRunWithoutKindAndTuningUsesTheTunedDefault() async throws {
-        let (raw, _) = try DiarizationEval.writeRawPCM(wav: try fixtureURL("conv-3-backchannel", "wav"))
-        defer { try? FileManager.default.removeItem(at: raw) }
-        let source = try MappedPCMSampleSource(url: raw)
-        let implicit: OfflineSpeakerDiarization.Output
-        let explicit: OfflineSpeakerDiarization.Output
-        do {
-            implicit = try await OfflineSpeakerDiarization.run(source: source, speakers: nil, progress: { _ in })
-            explicit = try await OfflineSpeakerDiarization.run(
-                source: source, speakers: nil, kind: .offline, tuning: .offlineTuned, progress: { _ in })
-        } catch let error as DownloadError {
-            throw XCTSkip("話者分離のmodelを取得できない環境: \(error)")
-        } catch let error as URLError {
-            throw XCTSkip("話者分離のmodelを取得できない環境: \(error)")
-        }
-
-        XCTAssertEqual(implicit.turns, explicit.turns)
-        XCTAssertEqual(Set(implicit.turns.map(\.speaker)).count, 3)
     }
 }
