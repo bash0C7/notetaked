@@ -63,16 +63,9 @@ struct Serve: AsyncParsableCommand {
     /// 読めない用語集は空として続け、理由をstderr（serve.log）へ出す
     private static func glossaryProvider(glossaryURL: URL, owner: String, outputDirectory: URL) -> @Sendable () -> Glossary {
         {
-            var base = Glossary()
-            if FileManager.default.fileExists(atPath: glossaryURL.path) {
-                do {
-                    base = try Glossary.load(from: glossaryURL)
-                } catch {
-                    FileHandle.standardError.write(Data("serve: 用語集を読めません（\(glossaryURL.path)）: \(error)\n".utf8))
-                }
+            GlossarySources.load(glossaryURL: glossaryURL, owner: owner, outputDirectory: outputDirectory) { reason in
+                FileHandle.standardError.write(Data("serve: \(reason)\n".utf8))
             }
-            return GlossarySources.assemble(
-                base: base, owner: owner, pastSpeakerNames: GlossarySources.pastSpeakerNames(in: outputDirectory))
         }
     }
 

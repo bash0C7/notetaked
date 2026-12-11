@@ -32,12 +32,12 @@ public actor SessionArchive {
 
     // MARK: - 収録中の収録
 
-    /// 収録を始める。以後`appendLive`はこの収録へ書く
-    public func begin(prefix: String, in directory: URL) {
-        current = (SessionStore(directory: directory, prefix: prefix), directory)
+    /// 収録を始める。以後`appendLive`はこの収録へ書く。`livePlatform`は`live.txt`へ本文を足す発話のplatform
+    public func begin(prefix: String, in directory: URL, livePlatform: Platform = .mac) {
+        current = (SessionStore(directory: directory, prefix: prefix, livePlatform: livePlatform), directory)
     }
 
-    /// 収録中の収録の`timed.jsonl`へ足す。mac発話の本文は`live.txt`にも足す
+    /// 収録中の収録の`timed.jsonl`へ足す。収録の端末の発話の本文は`live.txt`にも足す
     public func appendLive(_ record: Record) async throws {
         guard let current else { throw SessionArchiveError.recording("収録していません") }
         try await current.store.append(record)

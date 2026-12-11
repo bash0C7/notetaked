@@ -7,10 +7,19 @@ public struct CaptureTimeline: Equatable, Sendable {
         public var device: InputDevice
     }
 
+    /// `sample`から`endSample`の手前までの方位
+    public struct DirectionSpan: Equatable, Sendable {
+        public var sample: Int64
+        public var endSample: Int64
+        public var direction: Direction
+    }
+
     /// sample番号の昇順
     public private(set) var anchors: [CaptureAnchor] = []
     /// sample番号の昇順
     public private(set) var devices: [DeviceChange] = []
+    /// sample番号の昇順。空間収録でなければ空
+    public private(set) var directions: [DirectionSpan] = []
 
     public init(lines: [CaptureMetaLine] = []) {
         for line in lines {
@@ -26,6 +35,9 @@ public struct CaptureTimeline: Equatable, Sendable {
         case .device(let sample, let device):
             let index = devices.firstIndex { $0.sample > sample } ?? devices.count
             devices.insert(DeviceChange(sample: sample, device: device), at: index)
+        case .direction(let sample, let endSample, let direction):
+            let index = directions.firstIndex { $0.sample > sample } ?? directions.count
+            directions.insert(DirectionSpan(sample: sample, endSample: endSample, direction: direction), at: index)
         case .state:
             break
         }

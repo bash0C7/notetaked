@@ -22,7 +22,14 @@ final class MobileModel {
     var settings = MobileSettings()
 
     private(set) var isRecording = false
-    private(set) var lastText = ""
+    /// 今`utterances`が表している収録のprefix。停止の後も、次の収録が始まるまで残す
+    private var displayedPrefix: String?
+    /// ライブ表示の発話。L1で出て、L2で文が変わった発話は同じidで上書きされる（`l1Text`が付く）
+    private(set) var utterances: [Utterance] = []
+    /// L0（暫定）の文。確定すると消える
+    private(set) var volatileText = ""
+    /// `Documents`の収録（新しい順）
+    private(set) var recordings: [RecordingEntry] = []
     /// WatchRelayが現在扱っているWatch session（=収録）の数。ContentViewに「Watch: N stream」で出す
     private(set) var watchStreams = 0
     var lastError: String?
@@ -48,6 +55,11 @@ final class MobileModel {
     private var isMicBusy = false
 
     private let recorder = Recorder()
+    private let livePipeline = MobileLivePipeline()
+    /// 直前に使った収録のprefix。同じ秒に開始と区切りが重なってもprefixが衝突しないよう、開始時刻をずらすのに使う
+    private var lastPrefix: String?
+    /// 収録中の認識の系統。収録の始めに、Dの資材を用意できたかで決める
+    private var liveMode = DualLiveTranscriber.Mode.dual
     private var recordingStartedAtMS: Int64?
     /// 開始と停止を1本の列にする。準備中の停止は開始が終わってから`recorder.stop()`へ届き、
     /// 再開は停止の完了を待つ（`Recorder.start`が`await`の間に再入されるのを避ける）
@@ -80,6 +92,7 @@ final class MobileModel {
         }
         connectWatch()
         didBecomeActive()
+        refreshRecordings()
     }
 
     /// `Documents/watch-status.json`。更新のたびに保存し、起動時に読み戻す
@@ -433,20 +446,19 @@ final class MobileModel {
         lifecycleTask = Task {
             await previous?.value
             do {
-                try await Transcriber.ensureAssets(locale: Self.locale)
+                let preparation = try await self.livePipeline.prepare(locale: Self.locale)
+                self.liveMode = preparation.mode
+                for notice in preparation.notices { Diag.log("live: \(notice)") }
                 // 準備中に停止が押されたら、マイクを開かずに終える
                 guard self.isRecording else { return }
                 let box = WeakBox(self)
                 // 開始前に届く通知は無いので、ここで履歴を作り直す。失敗したらcatchで元へ戻す
                 self.levelHistory = LevelHistory()
                 self.lastTextAtMS = nil
-                try await self.recorder.start(
-                    locale: Self.locale,
-                    onPiece: { piece, _, _ in
-                        Task { @MainActor in
-                            guard let model = box.value else { return }
-                            model.handleFinalPiece(piece)
-                        }
+                let prefix = self.nextPrefix()
+                let started = try await self.recorder.start(
+                    makePipeline: { input, direction in
+                        try await self.openPipeline(prefix: prefix, input: input, direction: direction)
                     },
                     onLevel: { atMS, dbfs in
                         Task { @MainActor in
@@ -458,7 +470,9 @@ final class MobileModel {
                 if self.isRecording {
                     self.recordingStartedAtMS = Self.currentMS()
                 } else {
-                    try? await self.recorder.stop()
+                    _ = await self.recorder.stop()
+                    await started.settled()
+                    self.refreshRecordings()
                 }
             } catch {
                 self.isRecording = false
@@ -480,22 +494,90 @@ final class MobileModel {
         let previous = lifecycleTask
         lifecycleTask = Task {
             await previous?.value
-            do {
-                try await self.recorder.stop()
-            } catch {
-                self.lastError = "録音の停止に失敗しました: \(error.localizedDescription)"
-            }
+            let closed = await self.recorder.stop()
             // マイクを閉じ終えてから、無音再生を再開する（audio sessionを奪い合わない）
             self.isMicBusy = false
             self.applyListeningDecision()
+            self.volatileText = ""
+            self.refreshRecordings()
+            // 合成の残りの待ちは、停止の応答を遅らせないよう裏で行う。終わったら一覧を直す
+            await closed?.settled()
+            self.refreshRecordings()
         }
     }
 
-    /// Task 12でローカル保存につなぐまで、確定した文字は画面の一覧へ出すだけにする
-    private func handleFinalPiece(_ piece: TranscriptPiece) {
-        guard !piece.text.isEmpty else { return }
-        lastText = piece.text
-        lastTextAtMS = Self.currentMS()
+    /// マイクを止めずに、収録を区切って新しい収録へ移る。生音声は途切れない
+    func rotateRecording() {
+        guard isRecording else { return }
+        let previous = lifecycleTask
+        lifecycleTask = Task {
+            await previous?.value
+            guard self.isRecording else { return }
+            do {
+                let prefix = self.nextPrefix()
+                let result = try await self.recorder.rotate { input, direction in
+                    try await self.openPipeline(prefix: prefix, input: input, direction: direction)
+                }
+                self.refreshRecordings()
+                await result.closed.settled()
+                self.refreshRecordings()
+            } catch {
+                self.lastError = "収録の区切りに失敗しました: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func nextPrefix() -> String {
+        let prefix = MobileRecordingStore.makePrefix(date: Date(), excluding: lastPrefix)
+        lastPrefix = prefix
+        return prefix
+    }
+
+    /// 新しい収録のライブ処理を始め、表示を新しい収録へ切り替える。切り替えた後は古い収録のL2の再送が
+    /// 届いても、prefixが違うので表示へ混ぜない
+    private func openPipeline(
+        prefix: String, input: InputDevice, direction: @escaping @Sendable (Int64, Int64) async -> Direction?
+    ) async throws -> LiveSessionPipeline {
+        let pipeline = try await livePipeline.open(
+            prefix: prefix, source: .mic, owner: settings.ownerName, deviceID: settings.deviceID,
+            deviceName: settings.deviceName, input: input, locale: Self.locale, mode: liveMode, direction: direction)
+        displayedPrefix = prefix
+        utterances = []
+        volatileText = ""
+        let events = pipeline.events
+        let box = WeakBox(self)
+        Task { @MainActor in
+            for await event in events {
+                guard let model = box.value else { return }
+                model.handle(event, prefix: prefix)
+            }
+        }
+        return pipeline
+    }
+
+    private func handle(_ event: LiveSessionEvent, prefix: String) {
+        switch event {
+        case .volatile(let text):
+            guard prefix == displayedPrefix else { return }
+            volatileText = text
+        case .utterance(let utterance):
+            // 閉じた収録の遅れた再送は、表示にもL0にも触れずに捨てる
+            guard LiveUtterances.accepts(utterance, displayedPrefix: displayedPrefix) else { return }
+            // 同じidの再送（L2で文が変わった）は、次の発話のL0を出している最中に届くので、L0を消さない
+            if !utterances.contains(where: { $0.id == utterance.id }) {
+                volatileText = ""
+                lastTextAtMS = Self.currentMS()
+            }
+            LiveUtterances.upsert(utterance, into: &utterances)
+        case .log(let message):
+            Diag.log("live: \(message)")
+        case .error(let message):
+            lastError = message
+        }
+    }
+
+    func refreshRecordings() {
+        recordings = MobileRecordingStore.entries()
     }
 
     private static let locale = Locale(identifier: "ja-JP")

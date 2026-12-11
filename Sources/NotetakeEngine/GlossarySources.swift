@@ -22,6 +22,22 @@ public enum GlossarySources {
         return names
     }
 
+    /// 収録の始めに引く用語集。設定の`glossaryURL`の用語集（無ければ空）に、ownerと`outputDirectory`の過去の話者の名前を足す。
+    /// 読めない用語集は空として続け、理由を`onReadFailure`へ渡す（用語集が壊れていても収録は始める）
+    public static func load(
+        glossaryURL: URL, owner: String, outputDirectory: URL, onReadFailure: (String) -> Void = { _ in }
+    ) -> Glossary {
+        var base = Glossary()
+        if FileManager.default.fileExists(atPath: glossaryURL.path) {
+            do {
+                base = try Glossary.load(from: glossaryURL)
+            } catch {
+                onReadFailure("用語集を読めません（\(glossaryURL.path)）: \(error)")
+            }
+        }
+        return assemble(base: base, owner: owner, pastSpeakerNames: pastSpeakerNames(in: outputDirectory))
+    }
+
     /// `base`（設定の用語集）に、ownerと過去の話者の名前を足した用語集。重複と空の名前は除く
     public static func assemble(base: Glossary, owner: String, pastSpeakerNames: [String]) -> Glossary {
         var glossary = base

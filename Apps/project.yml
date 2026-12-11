@@ -75,6 +75,9 @@ targets:
         UILaunchScreen: {}
         NSMicrophoneUsageDescription: 会議の音声を文字起こしするためにマイクを使います。
         UIBackgroundModes: [audio]
+        # Documents（収録の読み物・記録）を「ファイル」appから見せ、その場で開けるようにする
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.bash0c7.notetake.ios
