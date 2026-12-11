@@ -110,6 +110,17 @@ final class LiveLayerStateTests: XCTestCase {
         XCTAssertTrue(state.drain().isEmpty)
     }
 
+    func testDictationLostReleasesWaitingPrimaryAndStopsWaitingForLaterOnes() {
+        var state = LiveLayerState(primaryWaitMS: 4_000)
+        _ = state.speech(piece("待っている", 0, 1_000, final: true), nowMS: 0)
+
+        let released = readies(state.dictationLost(nowMS: 100))
+        let later = readies(state.speech(piece("降格後", 2_000, 3_000, final: true), nowMS: 200))
+
+        XCTAssertEqual(released.map(\.primary.text), ["待っている"])
+        XCTAssertEqual(later.map(\.primary.text), ["降格後"])
+    }
+
     func testSingleModeReleasesPrimaryImmediately() {
         var state = LiveLayerState(primaryWaitMS: 0)
 
@@ -132,6 +143,8 @@ final class LagJudgeTests: XCTestCase {
         var judge = LagJudge()
 
         XCTAssertFalse(judge.observe(fedEndMS: 20_000, resultEndMS: 9_999, nowMS: 0))
+        XCTAssertFalse(judge.observe(fedEndMS: 30_000, resultEndMS: 15_000, nowMS: 10_000))
+        XCTAssertFalse(judge.observe(fedEndMS: 35_000, resultEndMS: 20_000, nowMS: 20_000))
         XCTAssertFalse(judge.observe(fedEndMS: 40_000, resultEndMS: 25_000, nowMS: 29_999))
         XCTAssertTrue(judge.observe(fedEndMS: 50_000, resultEndMS: 30_000, nowMS: 30_000))
     }
@@ -141,8 +154,10 @@ final class LagJudgeTests: XCTestCase {
         _ = judge.observe(fedEndMS: 20_000, resultEndMS: 0, nowMS: 0)
         _ = judge.observe(fedEndMS: 30_000, resultEndMS: 29_000, nowMS: 20_000)
 
-        XCTAssertFalse(judge.observe(fedEndMS: 60_000, resultEndMS: 40_000, nowMS: 40_000))
-        XCTAssertTrue(judge.observe(fedEndMS: 90_000, resultEndMS: 40_000, nowMS: 70_000))
+        XCTAssertFalse(judge.observe(fedEndMS: 60_000, resultEndMS: 40_000, nowMS: 25_000))
+        XCTAssertFalse(judge.observe(fedEndMS: 70_000, resultEndMS: 40_000, nowMS: 35_000))
+        XCTAssertFalse(judge.observe(fedEndMS: 80_000, resultEndMS: 40_000, nowMS: 45_000))
+        XCTAssertTrue(judge.observe(fedEndMS: 90_000, resultEndMS: 40_000, nowMS: 55_000))
     }
 
     func testLagExactlyAtThresholdIsNotLagging() {
@@ -150,5 +165,26 @@ final class LagJudgeTests: XCTestCase {
 
         XCTAssertFalse(judge.observe(fedEndMS: 10_000, resultEndMS: 0, nowMS: 0))
         XCTAssertFalse(judge.observe(fedEndMS: 10_000, resultEndMS: 0, nowMS: 99_000))
+    }
+
+    func testSilenceBetweenLaggingResultsIsNotCountedAsContinuedLag() {
+        var judge = LagJudge()
+
+        XCTAssertFalse(judge.observe(fedEndMS: 20_000, resultEndMS: 0, nowMS: 0))
+        // 40秒、結果が来なかった（無音）。明けの結果が遅れて見えても、30秒続いたとは数えない
+        XCTAssertFalse(judge.observe(fedEndMS: 60_000, resultEndMS: 40_000, nowMS: 40_000))
+        XCTAssertFalse(judge.observe(fedEndMS: 70_000, resultEndMS: 40_000, nowMS: 50_000))
+        XCTAssertFalse(judge.observe(fedEndMS: 80_000, resultEndMS: 40_000, nowMS: 60_000))
+        XCTAssertFalse(judge.observe(fedEndMS: 90_000, resultEndMS: 40_000, nowMS: 69_999))
+        XCTAssertTrue(judge.observe(fedEndMS: 100_000, resultEndMS: 40_000, nowMS: 70_000))
+    }
+
+    func testGapExactlyAtMaxKeepsTheTimer() {
+        var judge = LagJudge()
+
+        XCTAssertFalse(judge.observe(fedEndMS: 20_000, resultEndMS: 0, nowMS: 0))
+        XCTAssertFalse(judge.observe(fedEndMS: 30_000, resultEndMS: 0, nowMS: 10_000))
+        XCTAssertFalse(judge.observe(fedEndMS: 40_000, resultEndMS: 0, nowMS: 20_000))
+        XCTAssertTrue(judge.observe(fedEndMS: 50_000, resultEndMS: 0, nowMS: 30_000))
     }
 }

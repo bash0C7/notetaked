@@ -82,26 +82,40 @@ public actor DualLiveTranscriber {
         for line in pendingLogs { continuation.yield(.log(line)) }
         pendingLogs = []
 
-        let speechResults = try await speech.start()
+        let speechResults: AsyncStream<TranscriptPiece>
+        do {
+            speechResults = try await speech.start()
+        } catch {
+            // Sが始まらなければ何も流れない。まだ始めていないDも含めて後始末し、出力を閉じて投げる
+            closed = true
+            await dictation?.cancel()
+            continuation.finish()
+            self.continuation = nil
+            throw error
+        }
         var dictationResults: AsyncStream<TranscriptPiece>?
         if let dictation {
             do {
                 dictationResults = try await dictation.start()
             } catch {
+                // Sだけで続ける。半端に始まったDは止めておく
                 self.dictation = nil
-                state = LiveLayerState(primaryWaitMS: 0)
-                continuation.yield(.log("Dを始められないため、Sだけで認識する: \(error)"))
+                await dictation.cancel()
+                emit([.log("Dを始められないため、Sだけで認識する: \(error)")])
+                emit(state.dictationLost(nowMS: nowMS()))
             }
         }
 
         consumers.append(
             Task {
                 for await piece in speechResults { await self.receiveSpeech(piece) }
+                self.speechStreamEnded()
             })
         if let dictationResults {
             consumers.append(
                 Task {
                     for await piece in dictationResults { await self.receiveDictation(piece) }
+                    await self.dictationStreamEnded()
                 })
         }
         let tickMS = self.tickMS
@@ -114,8 +128,10 @@ public actor DualLiveTranscriber {
         return stream
     }
 
-    /// 同じ音声をS・Dへ流す。Dには複製を渡す（bufferは1系統へしか渡せない）
+    /// 同じ音声をS・Dへ流す。Dには複製を渡す（bufferは1系統へしか渡せない）。
+    /// 呼び出しは逐次にする（前の`feed`が返ってから次を呼ぶ）。`finish()` / `cancel()`の後に来た音声は捨てる
     public func feed(_ buffer: sending AVAudioPCMBuffer, at sampleTime: AVAudioFramePosition) async {
+        guard !closed else { return }
         let rate = inputFormat.sampleRate
         fedEndMS = Int64((Double(sampleTime + AVAudioFramePosition(buffer.frameLength)) / rate * 1000).rounded())
         if let dictation {
@@ -187,11 +203,24 @@ public actor DualLiveTranscriber {
         emit(state.tick(nowMS: nowMS()))
     }
 
-    /// 負荷を下げるためDを止めて`.single`へ。待っていた組は、待ちの上限まで待ってSだけで出る
+    /// 結果のstreamが`finish()` / `cancel()`なしに終わった。Sが死んだら認識が止まるので`.error`で知らせる
+    private func speechStreamEnded() {
+        guard !closed else { return }
+        emit([.error("Sの認識が途中で止まった。以降の確定は出ない")])
+    }
+
+    /// Dが死んだだけなら、Sだけで続ける
+    private func dictationStreamEnded() async {
+        guard !closed else { return }
+        await degrade(reason: "Dの認識が途中で止まった")
+    }
+
+    /// Dを止めて`.single`へ。待っていた組は待たずにSだけで出る
     private func degrade(reason: String) async {
         guard let stopped = dictation, !closed else { return }
         dictation = nil
         emit([.log("\(reason)ため、Dを止めてSだけで認識する")])
+        emit(state.dictationLost(nowMS: nowMS()))
         await stopped.cancel()
     }
 

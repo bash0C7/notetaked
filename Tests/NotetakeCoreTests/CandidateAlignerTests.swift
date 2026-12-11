@@ -165,3 +165,17 @@ private func dictation(_ text: String, _ start: Int64, _ end: Int64) -> FusionCa
     #expect(due.map(\.id) == [left, right])
     #expect(due.allSatisfy { $0.secondaries.isEmpty })
 }
+
+@Test func alignerStopsWaitingForSecondariesOnceTheWaitIsSetToZero() {
+    var aligner = CandidateAligner()
+    let waiting = UUID()
+    let later = UUID()
+    aligner.addPrimary(speech("待っている", 0, 1_000), id: waiting, nowMS: 0)
+    #expect(aligner.due(nowMS: 100).isEmpty)
+
+    aligner.setPrimaryWait(ms: 0)
+
+    #expect(aligner.due(nowMS: 100).map(\.id) == [waiting])
+    aligner.addPrimary(speech("後から来る", 2_000, 3_000), id: later, nowMS: 200)
+    #expect(aligner.due(nowMS: 200).map(\.id) == [later])
+}

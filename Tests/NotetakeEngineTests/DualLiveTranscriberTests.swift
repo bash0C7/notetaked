@@ -12,6 +12,7 @@ actor ScriptedRecognizer: LiveRecognizer {
     private(set) var cancelled = false
     private(set) var finished = false
     var finishError: Error?
+    var startError: Error?
 
     init(format: AVAudioFormat = ScriptedRecognizer.format) {
         inputFormat = format
@@ -21,6 +22,7 @@ actor ScriptedRecognizer: LiveRecognizer {
         commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
 
     func start() async throws -> AsyncStream<TranscriptPiece> {
+        if let startError { throw startError }
         let (stream, continuation) = AsyncStream<TranscriptPiece>.makeStream()
         self.continuation = continuation
         return stream
@@ -47,6 +49,10 @@ actor ScriptedRecognizer: LiveRecognizer {
     }
 
     func setFinishError(_ error: Error) { finishError = error }
+    func setStartError(_ error: Error) { startError = error }
+
+    /// finish / cancelの前に結果のstreamだけが終わる（認識が途中で死ぬ）
+    func endStream() { continuation?.finish() }
 }
 
 final class TestClock: @unchecked Sendable {
@@ -84,6 +90,7 @@ actor OutputCollector {
 
     var volatileTexts: [String] { outputs.compactMap { if case .volatile(let t) = $0 { t } else { nil } } }
     var primaryCount: Int { outputs.filter { if case .primary = $0 { true } else { false } }.count }
+    var errors: [String] { outputs.compactMap { if case .error(let t) = $0 { t } else { nil } } }
     var logs: [String] { outputs.compactMap { if case .log(let t) = $0 { t } else { nil } } }
     var readies: [(primary: FusionCandidate, secondaries: [FusionCandidate])] {
         outputs.compactMap {
@@ -101,9 +108,12 @@ final class DualLiveTranscriberTests: XCTestCase {
         let collector: OutputCollector
     }
 
-    private func makeRig(dual: Bool) async throws -> Rig {
+    private func makeRig(
+        dual: Bool, prepare: (ScriptedRecognizer, ScriptedRecognizer?) async -> Void = { _, _ in }
+    ) async throws -> Rig {
         let speech = ScriptedRecognizer()
         let dictation = dual ? ScriptedRecognizer() : nil
+        await prepare(speech, dictation)
         let clock = TestClock()
         let transcriber = DualLiveTranscriber(
             speech: speech, dictation: dictation, inputFormat: ScriptedRecognizer.format,
@@ -209,19 +219,30 @@ final class DualLiveTranscriberTests: XCTestCase {
         try await rig.transcriber.finish()
     }
 
+    /// 遅れた暫定結果を、時計を進めながら1件ずつ処理させる（処理の完了を出力で待つので、時計の読みが決まる）
+    private func emitLaggingResults(
+        _ recognizer: ScriptedRecognizer?, rig: Rig, atMS times: [Int64], resultEndMS: Int64
+    ) async {
+        for time in times {
+            rig.clock.advance(toMS: time)
+            await recognizer?.emit("遅れた結果\(time)", 0, resultEndMS, final: false)
+            let target = "遅れた結果\(time)"
+            _ = await rig.collector.waitUntil { outputs in
+                outputs.contains { if case .volatile(let text) = $0 { text == target } else { false } }
+                    || outputs.contains { if case .log = $0 { true } else { false } }
+            }
+        }
+    }
+
     func testDegradesToSingleWhenDictationLagsForThirtySeconds() async throws {
         let rig = try await makeRig(dual: true)
         // 流した音声は60秒。Dの結果は10秒より遅れた位置のまま、30秒かけて届き続ける
         await rig.transcriber.feed(Self.makeBuffer(frames: 16_000), at: 16_000 * 59)
 
-        await rig.dictation?.emit("遅れた結果", 0, 20_000, final: false)
-        // 時計を進める前に、1件目が処理され終わっていること
-        let firstSeen = await rig.collector.waitUntil { !$0.isEmpty }
-        XCTAssertTrue(firstSeen)
+        await emitLaggingResults(rig.dictation, rig: rig, atMS: [0, 10_000, 20_000], resultEndMS: 20_000)
         let before = await rig.transcriber.activeMode()
         XCTAssertEqual(before, .dual)
-        rig.clock.advance(toMS: 30_000)
-        await rig.dictation?.emit("遅れた結果", 0, 21_000, final: false)
+        await emitLaggingResults(rig.dictation, rig: rig, atMS: [30_000], resultEndMS: 21_000)
 
         let logged = await rig.collector.waitUntil { outputs in
             outputs.contains { if case .log = $0 { true } else { false } }
@@ -232,6 +253,195 @@ final class DualLiveTranscriberTests: XCTestCase {
         let cancelled = await rig.dictation?.cancelled
         XCTAssertEqual(cancelled, true)
         try await rig.transcriber.finish()
+    }
+
+    func testDegradesToSingleWhenSpeechLagsAndStopsDictationOnly() async throws {
+        let rig = try await makeRig(dual: true)
+        await rig.transcriber.feed(Self.makeBuffer(frames: 16_000), at: 16_000 * 59)
+
+        await emitLaggingResults(rig.speech, rig: rig, atMS: [0, 10_000, 20_000, 30_000], resultEndMS: 20_000)
+
+        let logged = await rig.collector.waitUntil { outputs in
+            outputs.contains { if case .log = $0 { true } else { false } }
+        }
+        XCTAssertTrue(logged)
+        let mode = await rig.transcriber.activeMode()
+        let dictationCancelled = await rig.dictation?.cancelled
+        let speechCancelled = await rig.speech.cancelled
+        XCTAssertEqual(mode, .single)
+        XCTAssertEqual(dictationCancelled, true)
+        XCTAssertFalse(speechCancelled, "Sは止めない")
+        try await rig.transcriber.finish()
+    }
+
+    func testSilenceBetweenLaggingResultsDoesNotDegrade() async throws {
+        let rig = try await makeRig(dual: true)
+        await rig.transcriber.feed(Self.makeBuffer(frames: 16_000), at: 16_000 * 59)
+
+        // 遅れて届いた結果の後に40秒の無音（結果なし）。無音明けの結果で、遅れが続いていたと数えない
+        await emitLaggingResults(rig.dictation, rig: rig, atMS: [0, 40_000], resultEndMS: 20_000)
+
+        let mode = await rig.transcriber.activeMode()
+        let cancelled = await rig.dictation?.cancelled
+        XCTAssertEqual(mode, .dual)
+        XCTAssertEqual(cancelled, false)
+        try await rig.transcriber.finish()
+    }
+
+    func testDegradationReleasesWaitingPrimaryWithoutWaitingForTheTimeout() async throws {
+        let rig = try await makeRig(dual: true)
+        await rig.speech.emit("待っている", 0, 1_000, final: true)
+        _ = await rig.collector.waitUntil { outputs in
+            outputs.contains { if case .primary = $0 { true } else { false } }
+        }
+
+        await rig.dictation?.endStream()
+
+        let released = await rig.collector.waitUntil { outputs in
+            outputs.contains { if case .candidatesReady = $0 { true } else { false } }
+        }
+        XCTAssertTrue(released, "時計を進めていないのに出る")
+        try await rig.transcriber.finish()
+    }
+
+    func testPrimaryAfterDegradationIsReleasedImmediately() async throws {
+        let rig = try await makeRig(dual: true)
+        await rig.dictation?.endStream()
+        _ = await rig.collector.waitUntil { outputs in
+            outputs.contains { if case .log = $0 { true } else { false } }
+        }
+
+        await rig.speech.emit("降格後", 0, 1_000, final: true)
+
+        let released = await rig.collector.waitUntil { outputs in
+            outputs.contains { if case .candidatesReady = $0 { true } else { false } }
+        }
+        XCTAssertTrue(released)
+        try await rig.transcriber.finish()
+    }
+
+    func testDictationStreamEndingMidwayDegradesAndLogs() async throws {
+        let rig = try await makeRig(dual: true)
+
+        await rig.dictation?.endStream()
+
+        let logged = await rig.collector.waitUntil { outputs in
+            outputs.contains { if case .log = $0 { true } else { false } }
+        }
+        XCTAssertTrue(logged)
+        let mode = await rig.transcriber.activeMode()
+        XCTAssertEqual(mode, .single)
+        let errors = await rig.collector.errors
+        XCTAssertTrue(errors.isEmpty, "Dだけが死んでもエラーにしない")
+        try await rig.transcriber.finish()
+    }
+
+    func testSpeechStreamEndingMidwayEmitsError() async throws {
+        let rig = try await makeRig(dual: true)
+
+        await rig.speech.endStream()
+
+        let errored = await rig.collector.waitUntil { outputs in
+            outputs.contains { if case .error = $0 { true } else { false } }
+        }
+        XCTAssertTrue(errored)
+        try await rig.transcriber.finish()
+    }
+
+    func testNormalFinishAndCancelDoNotEmitErrorOrDegrade() async throws {
+        let finishing = try await makeRig(dual: true)
+        try await finishing.transcriber.finish()
+        _ = await finishing.collector.waitUntilEnded()
+        let cancelling = try await makeRig(dual: true)
+        await cancelling.transcriber.cancel()
+        _ = await cancelling.collector.waitUntilEnded()
+
+        let finishErrors = await finishing.collector.errors
+        let finishLogs = await finishing.collector.logs
+        let cancelErrors = await cancelling.collector.errors
+        let cancelLogs = await cancelling.collector.logs
+        XCTAssertTrue(finishErrors.isEmpty && finishLogs.isEmpty)
+        XCTAssertTrue(cancelErrors.isEmpty && cancelLogs.isEmpty)
+    }
+
+    func testDictationStartFailureFallsBackToSingleAndKeepsSpeechRunning() async throws {
+        struct Boom: Error {}
+        let rig = try await makeRig(dual: true) { _, dictation in await dictation?.setStartError(Boom()) }
+
+        let mode = await rig.transcriber.activeMode()
+        XCTAssertEqual(mode, .single)
+        let dictationCancelled = await rig.dictation?.cancelled
+        XCTAssertEqual(dictationCancelled, true, "始め損ねたDは後始末する")
+        let speechCancelled = await rig.speech.cancelled
+        XCTAssertFalse(speechCancelled)
+        let logged = await rig.collector.waitUntil { outputs in
+            outputs.contains { if case .log = $0 { true } else { false } }
+        }
+        XCTAssertTrue(logged)
+
+        await rig.speech.emit("Sだけで続く", 0, 1_000, final: true)
+        let released = await rig.collector.waitUntil { outputs in
+            outputs.contains { if case .candidatesReady = $0 { true } else { false } }
+        }
+        XCTAssertTrue(released, "待たずに出る")
+        try await rig.transcriber.finish()
+    }
+
+    func testSpeechStartFailureThrowsAndCleansUpDictationAndOutput() async throws {
+        struct Boom: Error {}
+        let speech = ScriptedRecognizer()
+        let dictation = ScriptedRecognizer()
+        await speech.setStartError(Boom())
+        let transcriber = DualLiveTranscriber(
+            speech: speech, dictation: dictation, inputFormat: ScriptedRecognizer.format,
+            tickMS: 10, nowMS: { 0 })
+
+        do {
+            _ = try await transcriber.start()
+            XCTFail("Sが始まらなければ投げる")
+        } catch {
+            XCTAssertTrue(error is Boom)
+        }
+        let dictationCancelled = await dictation.cancelled
+        XCTAssertTrue(dictationCancelled)
+    }
+
+    func testFinishAfterDegradationReleasesEachPrimaryOnceAndClosesTheStream() async throws {
+        let rig = try await makeRig(dual: true)
+        await rig.speech.emit("降格前", 0, 1_000, final: true)
+        _ = await rig.collector.waitUntil { outputs in
+            outputs.contains { if case .primary = $0 { true } else { false } }
+        }
+        await rig.dictation?.endStream()
+        _ = await rig.collector.waitUntil { outputs in
+            outputs.contains { if case .candidatesReady = $0 { true } else { false } }
+        }
+        await rig.speech.emit("降格後", 2_000, 3_000, final: true)
+        _ = await rig.collector.waitUntil { outputs in
+            outputs.filter { if case .primary = $0 { true } else { false } }.count == 2
+        }
+
+        try await rig.transcriber.finish()
+
+        let ended = await rig.collector.waitUntilEnded()
+        XCTAssertTrue(ended)
+        let readies = await rig.collector.readies
+        XCTAssertEqual(readies.map(\.primary.text), ["降格前", "降格後"])
+        let speechFinished = await rig.speech.finished
+        XCTAssertTrue(speechFinished)
+    }
+
+    func testFeedAfterFinishIsDropped() async throws {
+        let rig = try await makeRig(dual: true)
+        await rig.transcriber.feed(Self.makeBuffer(frames: 1_600), at: 0)
+        try await rig.transcriber.finish()
+
+        await rig.transcriber.feed(Self.makeBuffer(frames: 1_600), at: 1_600)
+
+        let speechFrames = await rig.speech.fedFrames
+        let dictationFrames = await rig.dictation?.fedFrames
+        XCTAssertEqual(speechFrames, 1_600)
+        XCTAssertEqual(dictationFrames, 1_600)
     }
 
     func testSpeechFinishFailureIsThrownAfterOutputIsClosed() async throws {

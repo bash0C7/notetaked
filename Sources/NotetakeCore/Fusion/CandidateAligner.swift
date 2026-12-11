@@ -17,7 +17,7 @@ public struct CandidateAligner: Sendable {
         var arrivedMS: Int64
     }
 
-    private let primaryWaitMS: Int64
+    private var primaryWaitMS: Int64
     private let orphanTTLMS: Int64
     private var pending: [Pending] = []
     // primaryが出た後・来る前のDの確定も、重なるL1が来れば使うため、TTLの間は割り当て済みでも残す。
@@ -27,6 +27,11 @@ public struct CandidateAligner: Sendable {
     public init(primaryWaitMS: Int64 = 4_000, orphanTTLMS: Int64 = 10_000) {
         self.primaryWaitMS = primaryWaitMS
         self.orphanTTLMS = orphanTTLMS
+    }
+
+    /// Dが使えなくなった時に、組が増えないprimaryをこれ以上待たせない。待っているものは次の`due`で出る。
+    public mutating func setPrimaryWait(ms: Int64) {
+        primaryWaitMS = ms
     }
 
     /// 同じidを2回渡さない前提（渡すと同じprimaryが2回dueに出る）。
