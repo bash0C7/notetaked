@@ -149,7 +149,10 @@ public actor StandaloneFinalizer {
     /// 手動の確定し直しの依頼の印。依頼を受けた時に置き、確定が成功するか、利用者が取り消すか、失敗が伝わるまで残す。
     /// 確定し直しの最中は、前の回の`finalize.json`と確定済みの記録が残り「一段目が済んだ」と区別できないので、
     /// 途中で落ちた時に回復が続きを行い、7日の生音声の削除が当たらないよう、この印で見分ける
+    /// 利用者が頼んだ確定し直しなので、自動の再試行の回数（`finalize-attempts`）は0へ戻す。
+    /// 回復が上限を超えて印を外した収録は4以上のまま残り、戻さないと1回の失敗で即`gaveUp`になるため
     public func requestRefinalize(prefix: String, speakers: Int?) throws {
+        FinalizeAttempts.clear(sessionDirectory: directory(prefix))
         try JSONFile.write(RefinalizeRequest(speakers: speakers), to: refinalizeRequestURL(directory(prefix)))
     }
 

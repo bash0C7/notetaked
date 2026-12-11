@@ -106,6 +106,38 @@ private func text(_ url: URL) throws -> String {
     #expect(try text(SessionFiles.finalURL(prefix: prefix, directory: output)) == markdown)
 }
 
+@Test func importPutsTheUtteranceDirectionIntoTheFinalMarkdownLocationLabel() async throws {
+    let output = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: output) }
+    let archive = SessionArchive(timeZone: TimeZone(identifier: "UTC")!)
+    try await seedProvisional(archive, in: output)
+    var directed = result()
+    directed.sources[0].utterances[0].direction = Direction(azimuthDeg: 90, confidence: 0.8)
+
+    _ = try await archive.importFinalize(result: directed, info: info(output), prefix: prefix, receivedAt: 1)
+
+    let lines = try text(SessionFiles.finalURL(prefix: prefix, directory: output)).split(separator: "\n")
+    #expect(lines[0].contains("（Mac 3時）"))
+    #expect(lines[1].contains("（Mac）"))
+}
+
+@Test func importLabelsTheLocationWithTheRecordingPlatformOfSessionInfo() async throws {
+    let output = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: output) }
+    let archive = SessionArchive(timeZone: TimeZone(identifier: "UTC")!)
+    try await seedProvisional(archive, in: output)
+    var directed = result()
+    directed.sources[0].utterances[0].direction = Direction(azimuthDeg: 90, confidence: 0.8)
+    var iphone = info(output)
+    iphone.platform = .ios
+
+    _ = try await archive.importFinalize(result: directed, info: iphone, prefix: prefix, receivedAt: 1)
+
+    let lines = try text(SessionFiles.finalURL(prefix: prefix, directory: output)).split(separator: "\n")
+    #expect(lines[0].contains("（iPhone 3時）"))
+    #expect(lines[1].contains("（iPhone）"))
+}
+
 @Test func importCompletesAfterACrashBetweenTheSpeakersFileAndTheAppend() async throws {
     let output = temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: output) }

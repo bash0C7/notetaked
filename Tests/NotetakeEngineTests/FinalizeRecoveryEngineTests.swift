@@ -419,6 +419,36 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         XCTAssertEqual(again.gaveUp, [], "依頼を外したので、次の回復では繰り返さない")
     }
 
+    func testTheIPhoneRecordingKeepsItsPlatformThroughFinalizeSoTheLocationLabelSaysIPhone() async throws {
+        let prefix = try await record()
+        let info = try JSONDecoder().decode(
+            CaptureSessionInfo.self,
+            from: Data(contentsOf: CaptureSessionPaths.sessionInfoURL(sessionDirectory: captureRoot.appendingPathComponent(prefix))))
+        XCTAssertEqual(info.platform, .ios)
+
+        try await finalizer(fakeEngines()).finalize(prefix: prefix, speakers: nil, progress: noProgress)
+
+        let markdown = try String(contentsOf: documents.appendingPathComponent("\(prefix).final.md"), encoding: .utf8)
+        XCTAssertTrue(markdown.contains("（iPhone）"), "Macと出さない")
+        XCTAssertFalse(markdown.contains("（Mac"))
+    }
+
+    func testAManualRefinalizeRequestResetsTheAttemptsLeftOverByRecovery() async throws {
+        let prefix = try await record()
+        let captureDirectory = captureRoot.appendingPathComponent(prefix)
+        let target = finalizer(fakeEngines(failTranscribe: URLError(.badServerResponse)))
+        try FinalizeAttempts.write(4, sessionDirectory: captureDirectory)  // 回復が上限を超えて印を外した後
+
+        try await target.requestRefinalize(prefix: prefix, speakers: nil)
+
+        XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 0)
+        // 手動の失敗は数えない。戻していなければ、次の自動の失敗が上限（4）を越えて即gaveUpになる
+        do { try await target.finalize(prefix: prefix, speakers: nil, manual: true, progress: noProgress) } catch {}
+        do { try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress) } catch {}
+        let recovery = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(recovery.gaveUp, [], "1回の失敗で諦めない")
+    }
+
     // MARK: - 整形とgate
 
     #if canImport(FoundationModels)

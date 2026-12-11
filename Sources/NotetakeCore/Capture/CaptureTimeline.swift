@@ -57,6 +57,20 @@ public struct CaptureTimeline: Equatable, Sendable {
         (Self.last(in: devices, atOrBefore: sample, key: \.sample) ?? devices.first)?.device
     }
 
+    /// sample範囲に重なる方位の行のうち、重なるsample数が最も多い行の方位。同数なら先の行。
+    /// 時間の合わせ方は`ms(atSample:)`と同じsample番号で行う（anchorの揺れに影響されない）。
+    /// 重なる行が無ければnil。長さ0の範囲は、そのsampleを含む行を重なりとして数える
+    public func dominantDirection(inSamples range: Range<Int64>) -> Direction? {
+        let upper = max(range.upperBound, range.lowerBound + 1)
+        var best: (overlap: Int64, direction: Direction)?
+        for span in directions {
+            let overlap = min(upper, span.endSample) - max(range.lowerBound, span.sample)
+            guard overlap > 0, overlap > (best?.overlap ?? 0) else { continue }
+            best = (overlap, span.direction)
+        }
+        return best?.direction
+    }
+
     private static func last<Element>(
         in elements: [Element], atOrBefore sample: Int64, key: (Element) -> Int64
     ) -> Element? {

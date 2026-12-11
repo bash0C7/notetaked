@@ -155,7 +155,8 @@ public actor LiveSessionPipeline {
             try JSONFile.write(
                 CaptureSessionInfo(
                     outputDirectory: configuration.outputDirectory.path, device: configuration.deviceID,
-                    deviceName: configuration.deviceName, owner: configuration.owner),
+                    deviceName: configuration.deviceName, owner: configuration.owner,
+                    platform: configuration.platform),
                 to: CaptureSessionPaths.sessionInfoURL(sessionDirectory: configuration.captureDirectory))
             let outputs = try await transcriber.start()
             phase = .recording

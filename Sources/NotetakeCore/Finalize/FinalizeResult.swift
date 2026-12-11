@@ -34,6 +34,8 @@ public struct FinalizeUtterance: Codable, Equatable, Sendable {
     public var confidence: Double?
     public var levelDBFS: Double
     public var input: InputDevice
+    /// 発話の時間範囲で最も長く重なった方位。方位の行が無い収録（Macの収録・旧meta）はnil
+    public var direction: Direction?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -44,11 +46,12 @@ public struct FinalizeUtterance: Codable, Equatable, Sendable {
         case confidence
         case levelDBFS = "level_dbfs"
         case input
+        case direction
     }
 
     public init(
         id: UUID, speaker: String?, start: Int64, end: Int64, text: String, confidence: Double?,
-        levelDBFS: Double, input: InputDevice
+        levelDBFS: Double, input: InputDevice, direction: Direction? = nil
     ) {
         self.id = id
         self.speaker = speaker
@@ -58,6 +61,7 @@ public struct FinalizeUtterance: Codable, Equatable, Sendable {
         self.confidence = confidence
         self.levelDBFS = levelDBFS
         self.input = input
+        self.direction = direction
     }
 }
 
@@ -121,7 +125,8 @@ public enum FinalizeAssembler {
             utterances.append(
                 FinalizeUtterance(
                     id: makeID(), speaker: item.speaker, start: start, end: max(start, end), text: item.text,
-                    confidence: item.confidence, levelDBFS: levelDBFS(startSample..<endSample), input: input))
+                    confidence: item.confidence, levelDBFS: levelDBFS(startSample..<endSample), input: input,
+                    direction: timeline.dominantDirection(inSamples: startSample..<endSample)))
         }
 
         var speakers: [FinalizeSpeaker] = []

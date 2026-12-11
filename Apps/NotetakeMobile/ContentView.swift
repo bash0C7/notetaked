@@ -66,6 +66,10 @@ struct ContentView: View {
                     TextField("名前", text: $model.settings.ownerName)
                 }
 
+                Section("用語集") {
+                    NavigationLink("用語集を編集") { GlossarySettingsView() }
+                }
+
                 if let error = model.lastError {
                     Section {
                         Text(error).foregroundStyle(.red)
