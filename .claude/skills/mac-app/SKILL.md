@@ -19,6 +19,7 @@ description: Notetake.app（メニューバーapp + daemon）を起動し、メ�
 ## 設定Window（先に`ntmenu.sh "設定…"`で開く）
 - 値を読む: `scripts/ntget.sh "自分の名前"` / `"自動で区切る間隔"`
 - 値を入れる: `scripts/ntset.sh "<欄名>" "<値>" enter|close|""` — AXの`focused`+`value`で入れてからEnter（`enter`）またはcmd+W（`close`）。`click`+`keystroke`では入らない
+- 設定Windowには「用語集（1行に1語）」のTextEditorと保存ボタンもある。`ntget.sh` / `ntset.sh`で操作できるかは未確認（Macの実機の操作は人が行う）
 - 閉じる: `osascript -e 'tell application "System Events" to tell process "Notetake" to keystroke "w" using command down'`
 
 ## 画面確認

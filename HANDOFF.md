@@ -4,26 +4,74 @@
 
 ## 現在の状態
 
+### 構成: 端末ごとに完結する
+
+- **Mac・iPhone・Watchは接続しない**。Mac↔iPhoneの連携（ペアリング・QR・Bonjour + TLS PSK・`peer` / `peer_seg` / `watch_status`・`orphans.jsonl`）は削除した
+- **Mac**: メニューバーapp + `capture-daemon` + `serve`。マイクとsystem音声を文字起こしする
+- **iPhone**: 単独で動く。mic収録・ライブの層（L0〜L2）・収録後の確定（L3）・話者分離・整形をiPhoneの中で行い、出力を`Documents`（「ファイル」app）に置く。Watchの小片を受け取る
+- **Watch**: 録音して20秒の小片をiPhoneへ送り、止めると終わりの印を送る。iPhoneがWatchの収録を`<開始時刻>-watch`というiPhoneの収録として保存する。Macへは届かない
+- `NotetakeEngine`（Speech・Foundation Models・FluidAudio）をMacとiPhoneで共有する。`NotetakeCore`はWatchもlinkするので、Speech・Foundation Models・FluidAudioをimportしない
+
+### 層（L0〜L3）
+
+| 層 | 内容 |
+|---|---|
+| L0 | 暫定。`SpeechTranscriber`の`.fastResults`の暫定結果と、`DictationTranscriber`の暫定結果。最初の文字までが約0.5〜1.0秒（改修前は約11.5秒） |
+| L1 | 確定。`SpeechTranscriber`の確定。時刻の正は`audioTimeRange` |
+| L2 | 端末上のLLM（Foundation Models、`.permissiveContentTransformations`）がS・Dの候補と用語集と直前の確定発話（合成後の文、最大5件）から作る合成。`FabricationGuard`（作りすぎ・削りすぎ検査）で不採用ならL1のまま。LLMの待ち行列は端末ごとに1本・直列・未処理の上限3（超えたら古いものから諦めL1）。mic収録の要求を優先する |
+| L3 | 収録後の確定。一段目は生音声全体の2系統の認識と話者分離（合成なし）、二段目はその候補の合成。MacもiPhoneも、停止・区切りの後に始まる。二段目の候補は`<prefix>.candidates.jsonl` |
+
+- 発話の改訂は`timed.jsonl`の`revision` recordに残る（`layer`・合成後の`text`・`basis`・合成しなかった理由の`kept` / `keptDetail`）。Segmentの`layer`は既定L1で、取り込んだL3の確定はL3
+- iPhoneのライブも2系統（S・D）が既定で、遅れが溜まったら1系統へ降格する。Watchの収録は、ライブ処理を始める時に受け取り箱に3件以上溜まっていたら1系統で始める。L3は常に2系統
+- Apple Intelligenceが使えない端末では合成せず、L2はL1のまま（理由は`kept: unavailable`）。modelが後から使えるようになると、`.kept(.unavailable)`の発話はL3の二段目で合成し直す
+
+### 用語集
+
+- LLMの合成の入力にだけ効く（`contextualStrings`はja-JPで効かない）。S・Dの認識そのものは変えない
+- 内容: 設定の`glossary.json`の`terms`（Macは設定Windowの「用語集（1行に1語）」、iPhoneは「用語集を編集」。どちらも1行1語、`~/Library/Application Support/Notetake/glossary.json`相当）+ ownerの名前 + その端末の過去の収録の`<prefix>.speakers.json`の話者名（新しい100収録まで）
+- 収録の始め・L3の二段目の始めに引き直す（再起動は要らない）。読めない`glossary.json`は空として続け、上書きしない
+- 合成は、用語集の語を、候補のどちらかにある音から選ぶことしかできない。候補のどちらにも無い語は作らない（`proper-nouns`のCER 0.53は用語集を渡しても変わらなかった）
+
+### 検証ゲート（`make verify`）
+
+最終行が`verify: OK`。中身は次の順（どれかが落ちたら止まる）。
+
+1. `swift build`（警告ゼロ）
+2. `swift test`（Mac。実Speech・Foundation Modelsのtestを含む）
+3. `make app`（mac appのビルド。警告ゼロ・xcodebuildのscheme errorなし）
+4. iOS generic buildのコンパイル（署名なし、Watch app同梱、警告ゼロ）
+5. iOSシミュレーター（`iPhone 17e`）で`NotetakeEngineTests`（`.build/DerivedDataSim`）。Speechに依存するtestはskipされる
+6. iPhone appのシミュレーターbuild（警告ゼロ）
+
+実機・Watchの動作はこのゲートでは分からない。下の「実機で未確認」を参照。
+
+### 計測の要約（改修前 → 改修後）
+
+詳細は`docs/eval/2026-12-11-after.md`（改修前の値は`2026-12-11-baseline.md`、話者分離は`2026-12-11-diarization.md`）。Macの値は`notetaked eval`（実Speech・実LLM）、iOSシミュレーターはSpeechが使えないので話者分離と固定の候補での合成だけ。**SpeechのCERはMacの値だけで、iPhone実機は未確認**。
+
+- **L0までの時間**: 11.5〜11.6秒 → 0.5〜1.0秒（silenceの無音への幻聴だけ8.7秒）。L1の確定の遅れも、longで10.7秒 → 1.1秒、短文で3.0〜6.7秒 → 1.9〜3.0秒
+- **CER**（用語集なし → あり）: L2 ≤ L1は全fixtureで満たした（longの用語集ありで0.0292 → 0.0227）。L3 ≤ L2は、用語集なしのlongだけ満たさない（L3 0.0422 > L2 0.0325）。L3は一括認識の値のままで、ライブのL1より認識が悪いため（合成の問題ではない）。用語集ありのlongはL3 0.0162。固有名詞（proper-nouns）のCER 0.53は変わらない（候補のどちらにも音が無い語は作らない）
+- **話者分離**（合成fixture7本）: 人数が合う本数は3/7 → 6/7、調整用4本の平均DERは0.153 → 0.107。検証用の1本は改善せず（3人が2人）。Macは実時間の約130〜190倍、iOSシミュレーターは約19〜27倍。人の声では未確認
+- **合成**（iOSシミュレーター、固定の候補）: Foundation Modelsで動く。用語集の語をDの候補から選べ（CER 0.556 → 0）、候補に無い用語集の語は足さない
+
 ### 配置と署名
 - **Mac**: ビルドして使うMacはApple M4 ProとMacBook Air M3。どちらも`make install-app`で`/Applications/Notetake.app`を置き、appとdaemonを自己署名identity`Notetake Local Signing`で署名する（`Authority=Notetake Local Signing`）。identityは各Macのlogin keychainに別々に作るので、証明書はMacごとに違う。MacBook Air M3の版は`main`の現行コードで、この署名でマイクとsystem音声の両方が文字起こしされる。M4 Proの版はそのMacで確かめる
   - 自己署名にした理由: appを署名していたApple Development証明書がOCSPで失効し、`backgroundtaskmanagementd`が`Trust evaluate failure`でログイン時自動起動の登録を拒否した（「Operation not permitted」）。Apple Development証明書の失効は`security find-identity -v`に反映されず有効と表示されるので当てにしない
   - 作り方: login keychainに自己署名のコード署名証明書（10年）を作り、codeSignに限って信頼する（信頼しないと`codesign`が`errSecInternalComponent`）。Macごとに最初に1回`scripts/create-local-signing-identity.sh`を実行する（パスワードのダイアログが出る。初回の収録でTCCの許可が出る）。identityが無いMacでは`make daemon`がswift buildの前に失敗する（ad-hocへ落とさないのは、ビルドごとにcdhashが変わりTCCの許可が毎回外れるため）。mac targetは`Apps/project.yml`でManual署名、daemonは`Makefile`の`MAC_SIGN_IDENTITY`
 
 ### iPhone / Watch
-- iPhone 16eは`7b5597f`相当、Apple Watch Series 8は`d9bf139`相当。再署名にXcodeへのアカウントログインが要る（userは当面しない決定）
+- **実機に入っているのは改修前の版**（iPhone 16eは`7b5597f`相当、Apple Watch Series 8は`d9bf139`相当）。単独動作・多層・Watchの収録のiPhone保存は実機で動かしていない。再署名にXcodeへのアカウントログインが要る（userは当面しない決定）
 - 詳細と入れ替えの注意は`docs/ios-watch.md`
 
 ### Macで動いているもの（現行機能の要点）
-- 取り込みは`capture-daemon`（生音声をOS tmpへ書く）と`serve`（確定・出力・制御）の2process。収録の停止・区切りの後に、生音声全体を一括で文字起こし・話者分離して`final.md`と`speakers.json`を作る（収録中の発話に話者は付けない）
+- 取り込みは`capture-daemon`（生音声をOS tmpへ書く）と`serve`（ライブの層L0〜L2・確定L3・出力・制御）の2process。収録中はL0→L1→L2が流れ（発話に話者は付けない）、収録の停止・区切りの後に、生音声全体を一括で文字起こし・話者分離して`final.md`と`speakers.json`を作る（L3）。Macの合成は1本で、serveの`FusionGate`が直列にし、ライブを優先、L3の二段目は行ごとにライブが空の時だけ進む
 - `serve`が落ちたら、appが間隔を伸ばしながら（1→2→4→…最大30秒）諦めず再起動し、メニューとライブパネルに「serveを起動 / 再起動」がある。serveの起動・終了・stderrと、serveが送るerror・log（確定の失敗の文を含む）は`~/Library/Logs/Notetake/serve.log`（1MBで`serve.log.1`へ退避）。固まったserve（`SIGSTOP`）も「serveを再起動」で強制終了して起動し直す
 - 常時インジケーター: ライブパネルとiPhoneアプリに音量グラフと状態を常に出す（ゼロ音声3秒・開始の猶予5秒・文字が出ない30秒・daemon無応答15秒は初期値）
 - エラー表示: アイコン（`exclamationmark.triangle` / `waveform`）+ メニュー1行 + ライブパネルの赤い帯。**エラーの状態が回復したら消える**（`ErrorBook`、keyごと）。操作を断ったエラーは10秒の一時表示、収録を止めると収録の処理のエラーは消える。`再開待ち`が10秒続くと`capture.<source>.retrying`のエラーになる。spec: `docs/superpowers/specs/2026-11-19-error-indicator-design.md`（末尾の実装で決めたことが正）
 - 入力機器: 常に`--input-device`を渡し、保存値が無ければ`BuiltInMicrophoneDevice`。Continuity Capture（`ccwd` / `ccwl`）の機器は選択肢と自動追随から除く。OSの既定への追随はしない（AirPodsはパネルで選んだ時だけ）。pin先が切れたら録音を止めずOS既定へ落ち、表示も「既定」に戻る（前回のpinは覚えない）。内蔵マイクが既定の経路で、収録中にOSの既定をiPhoneのマイクへ替えても、segの`input.name`は内蔵のまま音声が続く
 - マイクの取り込みは入力だけのAUHALで行う。`AVAudioEngine`は出力機器と組になるため、既定の入力が出力（AirPods）と違うと`start`が`-10868`で失敗するか、成功しても音声が届かなかった。作り直す契機: 既定の入力・機器の一覧・サンプルレートの変化、開始失敗、音声が5秒届かない時（`CaptureStall`）
 - system音声はScreenCaptureKitで取る（macOS 27ではCoreAudio Process Tapだと音質が劣化した）。音を出すprocessが無い間も無音のbufferが届き続ける。Screen Recording TCC許可が要る
-- ペアリングはMacのメニュー「iPhoneとペアリング」のQRをiPhoneで読む（接続はBonjour + TLS PSK。QRはコードの伝達手段）
-- Macが収録していない時間に届いたWatch / iPhoneのsegは`orphans.jsonl`（保存先）に残る（失われない）。収録として取り込むかはissue #23で保留
-- 蓋を閉じると内蔵micは`-120.0 dBFS`のゼロ音声になり（機器は残る）、開けると約10秒で戻る。system音声（ScreenCaptureKit）とiPhoneの発話は蓋を閉じても取れる。蓋を閉じる収録はiPhoneで声を録り、Macの収録も続ける（system音声と、iPhoneが切れた時の保険）
+- 蓋を閉じると内蔵micは`-120.0 dBFS`のゼロ音声になり（機器は残る）、開けると約10秒で戻る。system音声（ScreenCaptureKit）は蓋を閉じても取れる
 
 ## 環境と注意
 
@@ -48,13 +96,35 @@
 ## user決定（今も有効）
 
 - **Xcodeへのアカウントログインはしない**。iPhone / Watchは最近使っていないので後回しにし、mac appを安定して使えることを優先する。iPhone / Watchに関わるほかの決定は`docs/ios-watch.md`
-- 人の声での話者分離の検証は行わない。人数が合わなければ`--speakers N`で確定し直す
-- M-unit（issue #23）は、日頃の利用でorphansに残る量と、収録として読みたい場面を見てから決める。それまでは今の動き（orphans）のまま
+- 話者分離は、合成fixtureで評価した（`docs/eval/2026-12-11-diarization.md`）。人の声での効果は、userの日頃の利用で確かめる。人数が合わなければ人数を指定して確定し直す（Mac: 「収録の話者」window、iPhone: 収録の詳細、CLI: `--speakers N`）
+- **issue #23（Macが収録していない時間のWatch / iPhoneのsegを収録として取り込むか）は不要になった**。Macはもうpeerのsegを受け取らず、Watchの収録はiPhoneが自分の収録として保存するため。issueはcloseしていない（userが決める）
 - ライブパネルの入力デバイス選択は、設定Windowでなくライブパネルだけに置く
+- watchOSシミュレーターのruntimeは入れない（ディスクが足りない）。iOSシミュレーターのbuildも、既存の`.build/DerivedData`・`.build/DerivedDataSim`だけを使う
 
 ## 未確認・既知の問題
 
 ### 実機で未確認
+
+**今回の改修（多層・端末ごとに完結）の分は、どれも実機で動かしていない**（確かめたのは、コンパイルと、Macの`swift test`・`notetaked eval`・iOSシミュレーターのtestだけ）。
+
+- **Mac**:
+  - 実マイク・system音声での、ライブの3層（L0→L1→L2）の通し。`notetaked eval`は音声ファイルを実時間で流す測定で、収録の通しではない
+  - 設定Windowの用語集の操作（1行1語の入力・保存・保存後の`serve`への反映、読めない`glossary.json`のとき上書きしないこと）
+  - 実収録の停止後に、L3の二段目（合成・`candidates.jsonl`）がserveで動くこと、用語集の保存後の`restartPending`の再起動
+- **iPhone**（`docs/ios-watch.md`に詳細）:
+  - 実機のmic収録、Speech（S・D。シミュレーターではSpeechが使えない）、Foundation Models、FluidAudio、FOAの方位
+  - 背面受信（Watch受信モード）とmic収録の両立（audio sessionの`.mixWithOthers`）
+  - `BGContinuedProcessingTask`: 実機での継続時間と、bundle IDの接頭辞の識別子（`io.github.bash0c7.notetake.ios.finalize` / `....finalize.*`）が通るか。通らなければ前面だけで続く
+  - 電池・発熱、区切りで新旧の文字起こしが並行する間のメモリ、「ファイル」appから`Documents`が見えること、画面の見た目
+- **Watch**: 手首を下げた時の挙動、終わりの印の送信、Watch→iPhone（受け取り箱→取り込み→`final.md`）の通し。watchOSシミュレーターのruntimeは入れていない（userの決定）ので、Watchのコードはコンパイルしただけ
+- **話者分離**: 人の声での効果は未確認。合成fixtureで評価した（このMacの日本語の声は全て同じ音だったため、話速・声の高さ・声道の長さの読み替えで話者を作った）。**戻し方**（人の声で、同じ人が複数に分かれる過分割が増えた時）:
+  - 場所: `Sources/NotetakeEngine/Finalize/OfflineSpeakerDiarization.swift`の`DiarizerTuning.offlineTuned`（`clusteringThreshold: 0.875`、`clusteringThresholdWithSpeakers: 0.7`、`vbxFa: 0.3`、`minSegmentDuration: 0.5`）
+  - 過分割が増えた時: まず`clusteringThreshold`を上げる（0.9。合成では`3-backchannel`のDERが悪化する）。それでも直らなければ`vbxFa`を改修前の0.07へ戻す（過統合が戻る）。全部戻すなら`defaultTuning(for: .offline)`を`.fluidAudioDefault`（`threshold` 0.6、`Fa` 0.07、`minSegmentDuration` 1.0）にする
+  - 逆に人が1人にまとまる過統合が出た時は`clusteringThreshold`を下げる（0.85。0.8以下は合成で1人が割れた）
+  - 検証は`notetaked eval --diarize-grid Tests/NotetakeEngineTests/Fixtures/eval/{conv,mono}-*.wav`（値は合成fixtureのもの）
+
+旧来のMac側の未確認:
+
 - **ログイン時の自動起動**: 再ログイン後に実際に自動起動するか（登録の判定は`enabled, allowed`）
 - **再開待ちが10秒続くと警告にする**判定（Coreで単体テスト済み、実機では未確認）
 - エラー表示: `31996c0`以降の版のキー付きの帯・一時表示の見た目、ディスク満杯からの回復（実機で再現していない）
@@ -63,10 +133,25 @@
 - micもsystemも`-120.0 dBFS`（完全な無音）のまま録音中の表示が続いた事故は原因未確定（その時の版の署名が`Authority=(unavailable)`だった。署名との関係は未確認）。今は常時インジケーターで気づける
 - 長時間のsystem音声: 最小構成（映像を使わない`width/height=2`）のScreenCaptureKitストリームが数時間持つか / 複数ディスプレイでの`SCShareableContent.current.displays.first`の妥当性
 - ライブインジケーター: 蓋を閉じている最中のパネルの文言（観測不能）/ 最小化でのマイクの点 / 欠測の赤（daemonの取り込みが止まる状況）
-- 確定: 停止から確定までの通しと、「収録の話者」windowでの確定の失敗・再試行の表示の実機確認が薄い。話者分離の過分割（同じ人が複数の話者に分かれる）は別の問題として残る。合成音声2人（Kyoko / Otoya）は両方「話者1」になった（原因未調査、人の声の検証はしない決定）
-- iPhone / Watch（Watch継続収録など）の未確認は`docs/ios-watch.md`
+- 確定: 停止から確定までの通しと、「収録の話者」windowでの確定の失敗・再試行の表示の実機確認が薄い
 
-### 既知の挙動・見送り
+### 既知の制限（userに影響があるもの）
+
+- **合成の作りすぎ検査（`FabricationGuard`）の限界**（受容した限界。検査は「候補に無い内容を足さない」の最優先で、完全ではない）:
+  - 読みの置換を許す規則のため、かな1〜3文字の削除塊が用語集の語に化けうる
+  - 4文字以上の共通語幹（「いたしま」など）をはさむ1箇所の肯定と否定の反転、共通区間をはさむ複数箇所の混合が通りうる（候補間の切り替えを共通する4文字以上の区間の中だけに限った規則の帰結）
+- **候補間の誤った選択は防げない**: S・Dのどちらかが間違った語を出し、合成がその間違いを選ぶことがある。`tech-terms`では、ライブの合成が「アクター」を「アクティ」に書き換えて採用した（L2のCERがL1と同じ0.2333）。候補のどちらにも無い語は直せない
+- **削りすぎ検査は、用語と字を一部共有する言い間違いの置換で、短文を誤って不採用にしうる**（不採用はL1に倒れるだけ）
+- **新しい収録の最初の発話が、Macのライブ表示から落ちうる**。新収録の最初の`.utterance`が`.status`より先に届くと、表示に載らない。窓は小さい（最初の確定は音声の約1秒後）。記録（`timed.jsonl`）とL3には残る
+- **生音声は7日で消える**（iPhone。確定が済んだものを起動時に消す）。確定し直し（人数を指定した話者分離のやり直し）ができるのは、生音声がある間だけ。Macの生音声は`$TMPDIR/notetake-capture/`でOS任せ
+- **合成は端末ごとに1本の待ち行列で、未処理の上限は3**。超えると古い発話の合成を諦めてL1のままにする。停止・区切りでは、合成の残りを最大5秒待ち、間に合わなかった分はL1のまま閉じる（L3の二段目が合成し直す）
+- L3が一括認識した文は、ライブのL1より悪いことがある（longの用語集なしで、L3 0.0390〜0.0422 > L1 0.0292〜0.0325）。二段目の合成は、候補に無い内容を足さないので、一括認識の誤りを直せない時がある
+- 無音・雑音への幻聴（「あ」など）はL1に残る。合成は1文字以下の候補を呼ばず（`kept(skipped)`）、幻聴を語に育てない
+- 話者分離: 合成fixtureでも、3人の会話が2人にまとまる（検証用`conv-3-holdout`）、長い発話の途中の約4秒が「発話なし」と見なされる取りこぼしが残る。調整の幅は狭い（`docs/eval/2026-12-11-diarization.md`）
+- iPhone: 確定の再試行タイマーが無い（次の起動か前面化の回復、または手動の確定し直しで続きから行く）。生音声を書けないbufferは文字起こしにも流さないので、ディスクが満杯だとライブも止まる（画面にエラーを出す）。Watchの収録の細かい制限は`docs/ios-watch.md`
+- Macの収録中、改訂の再送が書き込み中断と重なると、L1の表示のままの発話が1件出うる（記録は正しい）
+
+### 既知の挙動・見送り（Mac）
 - エラー表示（`error-indicator`）:
   - 確定を諦めた収録が生音声ごと残っている間は、確定し直すまでアイコンが警告のまま（起動時の回復が`final.<prefix>`を報告し直す）
   - serveが動いていない間（初回起動・出力先未設定を含む）もアイコンは警告（`hasError`が`serveIndicator`を数える）
@@ -76,7 +161,6 @@
   - テストで固定していない: `ServeSession`・`AppModel`の呼び出し箇所（どの操作として報告するか、回復・停止での解消・通知の送出）、整形とログイン項目の回復。目視のreviewのみ
 - ライブインジケーターのdeferredのminor（使っていて困ったら直す）:
   - 停止中のモニター（`MicLevelMonitor`）は「使える入力なし」になると、同じ固定先では`start`が何もしない。蓋を開けても開き直さず、起動に失敗しても同じ機器では再試行しない
-  - `lastPeerSeg`は消す箇所が無く、「今の収録に入りました」が区切り・停止の後も残る
   - `startRecording`の`isStartPending`の安全網は10秒。収録の開始が10秒を超えると解除され、モニターとdaemonがマイクを取り合いうる
   - `RecordingLevelReader`（`PCMTailReader`）はファイルを開いたまま同じoffsetで読み進めるので、縮んだ・作り直されたファイルに追従しない
   - `StatusArea`の判定文言は`lineLimit(1)`でパネルの最小幅480ptでは切れうる。`polishNote`（`LivePanelView` / `MenuContent`）には`lineLimit`が無い
@@ -88,16 +172,17 @@
 
 急ぎのものは無い。
 
-1. **userの日頃の利用から問い合わせを受ける**: 再ログイン後の自動起動、M-unit（issue #23）の要否。Watchの電池・中断・連続録音は`docs/ios-watch.md`
-2. **iPhone / Watchを入れ直す必要が出た時**: `docs/ios-watch.md`（Xcodeへのアカウントログインが要る。userは当面しない決定）
-3. **M-unitを採る場合**（issue #23）: planのTask 3（serveの振り分け）とTask 4（既存orphansの救済）。`docs/superpowers/plans/2026-10-18-watch-mac.md`（git未追跡）。採らないなら、Task 3・4は行わず今のまま（orphans）
+1. **iPhone / Watchを入れ直せる時**: `docs/ios-watch.md`に従って入れ、上の「実機で未確認」を順に確かめる。入れ直すにはXcodeへのアカウントログインが要る（userは当面しない決定）
+2. **Macの新しい版を`make install-app`で置く時**（userの収録中でない時に、了承を得て）: 実マイク・system音声のライブの3層と、設定Windowの用語集を確かめる
+3. **userの日頃の利用から**: 話者分離の過分割・過統合、合成の誤選択、再ログイン後の自動起動の問い合わせを受ける。Watchの電池・中断・連続録音は`docs/ios-watch.md`
 4. **Web版の構想**（issueは未作成、設計もspecも無い）: Googleログイン必須、データはGoogle Driveを正（ローカルはバッファ）、認可はGoogle OAuthでkeychain等の秘匿保存は使わずログインの都度取得、フロントはPicoRuby:wasmで完結、許可するアカウント（任意のGoogleか特定のWorkspaceドメインか）はサーバー起動時の設定で固定。まず、トークンをメモリ上のみで扱うOAuth（Authorization Code + PKCE等）、PicoRuby wasmからのHTTPS / fetch、Drive REST APIのscopeを調査する
 5. 次に落ちたserveがあれば、`~/Library/Logs/Notetake/serve.log`から終了理由を見る
 
 ## 参照
 
-- 設計spec（最初の全体設計。収録中の話者分離を前提にしていて古い部分がある）: `docs/superpowers/specs/2026-09-12-notetake-design.md`。現行の確定の設計: `2026-10-03-batch-finalize-redesign-design.md`。他は同dirの`specs/`・`plans/`（新しいものはgit未追跡）
+- 今回の改修: spec `docs/superpowers/specs/2026-12-11-standalone-multilayer-design.md`、plan `docs/superpowers/plans/2026-12-11-standalone-multilayer.md`（どちらもgit未追跡）。計測は`docs/eval/`（`2026-12-11-baseline.md`・`spike.md`・`diarization.md`・`after-mac.md`・`after.md`）
+- 設計spec（最初の全体設計。収録中の話者分離を前提にしていて古い部分がある）: `docs/superpowers/specs/2026-09-12-notetake-design.md`。確定の設計: `2026-10-03-batch-finalize-redesign-design.md`。他は同dirの`specs/`・`plans/`（新しいものはgit未追跡）
 - エラー表示: `docs/superpowers/specs/2026-11-19-error-indicator-design.md`、plan `docs/superpowers/plans/2026-11-19-error-indicator.md`（plan Task 5の記述は古く、specの追記が正。ともにgit未追跡）
 - iPhone / Watch: `docs/ios-watch.md`（Watch継続収録のspecもそこから辿る）
-- 課題: GitHub issues（openは#23のみ）。public repo: https://github.com/bash0C7/notetaked（default `main`）
-- 検証コマンド: `make verify`（ゲート。最終行`verify: OK`）/ `make test` / `make daemon` / `make project` / `make app` / `make install-app` / `make register-login-item`
+- 課題: GitHub issues（openは#23のみ。#23は不要になった）。public repo: https://github.com/bash0C7/notetaked（default `main`）
+- 検証コマンド: `make verify`（ゲート。最終行`verify: OK`）/ `make test` / `make daemon` / `make project` / `make app` / `make install-app` / `make register-login-item`。計測: `.build/release/notetaked eval <wav...>`

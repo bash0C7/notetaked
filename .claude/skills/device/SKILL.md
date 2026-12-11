@@ -14,4 +14,5 @@ description: iPhone 16e / Apple Watch Series 8へNotetakeをbuild・インスト
 
 ## 検証の型
 1. iPhone / Watchで開始→発話→停止（人の操作）
-2. iPhoneはMacへ送らず単独で動く。iPhoneのmic・Watchの確定した文字は、ローカル保存（別task）が入るまで画面の一覧に出るだけ。画面とconsole（`Diag.log`）で見る
+2. iPhoneは単独で動き、Macへは何も送らない。iPhoneのmic収録は`Documents`に`yyyy-MM-dd_HHmmss-iphone`の収録として、Watchの収録は`-watch`の収録として残る（「ファイル」appで見える）。画面（収録の一覧・詳細）とconsole（`Diag.log`）で見る
+3. 出力の取り出し: `xcrun devicectl device copy from --device <id> --domain-type appDataContainer --domain-identifier io.github.bash0c7.notetake.ios --source Documents --destination <dir>`。取り出した`<prefix>.final.md`・`.timed.jsonl`は`recordings` skillの`inspect.sh <prefix> <dir>`で読む。生音声は`Library/Application Support/Notetake/capture/<prefix>/`、診断のfileは`Library/Application Support/Notetake/diagnostics/`
