@@ -119,7 +119,7 @@
   - 電池・発熱、区切りで新旧の文字起こしが並行する間のメモリ、「ファイル」appから`Documents`が見えること、画面の見た目
 - **Watch**: 手首を下げた時の挙動、終わりの印の送信、Watch→iPhone（受け取り箱→取り込み→`final.md`）の通し。watchOSシミュレーターのruntimeは入れていない（userの決定）ので、Watchのコードはコンパイルしただけ
 - **話者分離**: 人の声での効果は未確認。合成fixtureで評価した（このMacの日本語の声は全て同じ音だったため、話速・声の高さ・声道の長さの読み替えで話者を作った）。**戻し方**（人の声で、同じ人が複数に分かれる過分割が増えた時）:
-  - 場所: `Sources/NotetakeEngine/Finalize/OfflineSpeakerDiarization.swift`の`DiarizerTuning.offlineTuned`（`clusteringThreshold: 0.875`、`clusteringThresholdWithSpeakers: 0.7`、`vbxFa: 0.3`、`minSegmentDuration: 0.5`）
+  - 場所: `Sources/NotetakeEngine/Diarization/OfflineSpeakerDiarization.swift`の`DiarizerTuning.offlineTuned`（`clusteringThreshold: 0.875`、`clusteringThresholdWithSpeakers: 0.7`、`vbxFa: 0.3`、`minSegmentDuration: 0.5`）
   - 過分割が増えた時: まず`clusteringThreshold`を上げる（0.9。合成では`3-backchannel`のDERが悪化する）。それでも直らなければ`vbxFa`を改修前の0.07へ戻す（過統合が戻る）。全部戻すなら`defaultTuning(for: .offline)`を`.fluidAudioDefault`（`threshold` 0.6、`Fa` 0.07、`minSegmentDuration` 1.0）にする
   - 逆に人が1人にまとまる過統合が出た時は`clusteringThreshold`を下げる（0.85。0.8以下は合成で1人が割れた）
   - 検証は`notetaked eval --diarize-grid Tests/NotetakeEngineTests/Fixtures/eval/{conv,mono}-*.wav`（値は合成fixtureのもの）
