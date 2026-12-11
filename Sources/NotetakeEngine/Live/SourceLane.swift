@@ -8,17 +8,20 @@ public enum SourceLaneError: Error, Equatable {
     case notIdle
 }
 
-/// 1つのsourceのライブ処理。渡された16kHz monoの音声を生音声（`.pcm` / `.meta.jsonl`）へ書き、
-/// 同じ音声を`DualLiveTranscriber`へ流し、出てきた確定・暫定・合成の入力を、時刻を壁時計に直して`Event`で渡す。
+/// 1つのsourceのライブ処理。16kHz monoの音声を`DualLiveTranscriber`へ流し、
+/// 出てきた確定・暫定・合成の入力を、時刻を壁時計に直して`Event`で渡す。
 /// 収録の記録（`timed.jsonl`）・seq・合成の提出は持たない。それは1収録を束ねる`LiveRecordingSession`の役目で、
 /// 1収録に複数のlaneを置ける（lane同士は互いを知らない）。
 ///
-/// 入力は`InputMode`で選ぶ。今は呼び出し側が`feed`で渡す`.push`（iPhone・Watch）だけで、
-/// capture-daemonが書いたファイルを読む入力（Mac）は、`InputMode`へ足す
+/// 入力は`InputMode`で選ぶ。呼び出し側が`feed`で渡す`.push`（iPhone・Watch。生音声（`.pcm` / `.meta.jsonl`）はこのlaneが書く）と、
+/// capture-daemonが書いた生音声のファイルを読む`.tail`（Mac。生音声は書かない）
 public actor SourceLane {
     public enum InputMode: Sendable {
         /// 呼び出し側が`feed`で渡す。生音声はこのlaneが書く
         case push
+        /// capture-daemonが書く`pcmURL`・`metaURL`を100msごとに読み進める。`startAtEnd`なら、開いた時点のpcmの末尾から読む
+        /// （serveが収録を途中から引き継ぐ時）。`feed`・`checkpoint`・`rollback`は使えない
+        case tail(pcmURL: URL, metaURL: URL, startAtEnd: Bool)
     }
 
     public struct Configuration: Sendable {
@@ -28,6 +31,8 @@ public actor SourceLane {
         /// 収録の始めの入力機器。音声のmetaに入力機器の記録が無い発話の入力機器にもなる
         public var inputDevice: InputDevice
         public var inputMode: InputMode
+        /// このlaneの発話の話し手。nilなら収録の`owner`。Macのsystem音声は、利用者本人ではなく相手側（`OwnerLabel.remote`）
+        public var owner: String?
         /// 合成の待ち行列での優先度。mic収録は`.mic`、Watch収録やsystem音声は`.watch`
         public var priority: FusionQueuePolicy.Priority
         /// 発話の壁時計の範囲の水平方位（空間収録だけ）。nilなら方位を付けない
@@ -35,13 +40,14 @@ public actor SourceLane {
 
         public init(
             source: Source = .mic, captureDirectory: URL, inputDevice: InputDevice, inputMode: InputMode = .push,
-            priority: FusionQueuePolicy.Priority = .mic,
+            owner: String? = nil, priority: FusionQueuePolicy.Priority = .mic,
             direction: (@Sendable (_ startMS: Int64, _ endMS: Int64) async -> Direction?)? = nil
         ) {
             self.source = source
             self.captureDirectory = captureDirectory
             self.inputDevice = inputDevice
             self.inputMode = inputMode
+            self.owner = owner
             self.priority = priority
             self.direction = direction
         }
@@ -73,6 +79,8 @@ public actor SourceLane {
         case recovered(LiveOperation)
     }
 
+    private static let pollInterval: Duration = .milliseconds(100)
+
     private enum Phase {
         case idle
         case opened
@@ -83,6 +91,7 @@ public actor SourceLane {
 
     public nonisolated let source: Source
     public nonisolated let priority: FusionQueuePolicy.Priority
+    public nonisolated let owner: String?
 
     private let configuration: Configuration
     private let transcriber: DualLiveTranscriber
@@ -91,6 +100,14 @@ public actor SourceLane {
     private var phase = Phase.idle
     private var emit: @Sendable (Event) -> Void = { _ in }
     private var writer: RawAudioWriter?
+    /// `.tail`の読み手。書き手が別のprocessなので、読むのはこのlaneだけ
+    private var tailPCM: PCMTailReader?
+    private var tailMeta: MetaTailReader?
+    private var pollTask: Task<Void, Never>?
+    /// `.tail`で文字起こしへ渡したsample数。文字起こしの時刻の原点（0）は、最初に渡したsampleの番号（`locator.firstSample`）
+    private var fedFrames: AVAudioFramePosition = 0
+    /// 発話の音量を読む生音声
+    private var pcmURL: URL
     private var locator = LivePieceLocator(firstSample: 0)
     /// `l1`を出した発話の壁時計の範囲。合成の入力の主候補の時刻にする（出せなかった発話の入力は捨てる）
     private var located: [UUID: LivePieceLocator.Location] = [:]
@@ -104,9 +121,15 @@ public actor SourceLane {
     private var writeFailing = false
     /// テストが生音声の書き込みの失敗を起こすための差し込み口。書き込みの直前に呼び、投げたら書けなかった扱いにする
     var writeFault: (@Sendable () throws -> Void)?
+    /// 同じく、書き直す位置へ戻す操作の失敗を起こす
+    var rollbackFault: (@Sendable () throws -> Void)?
 
     func setWriteFault(_ fault: (@Sendable () throws -> Void)?) {
         writeFault = fault
+    }
+
+    func setRollbackFault(_ fault: (@Sendable () throws -> Void)?) {
+        rollbackFault = fault
     }
 
     public init(configuration: Configuration, transcriber: DualLiveTranscriber) throws {
@@ -117,11 +140,14 @@ public actor SourceLane {
         self.configuration = configuration
         self.source = configuration.source
         self.priority = configuration.priority
+        self.owner = configuration.owner
         self.transcriber = transcriber
+        pcmURL = CaptureSessionPaths.pcmURL(sessionDirectory: configuration.captureDirectory, source: configuration.source)
         converter = try AudioConverter(from: PCMBuffer.captureFormat(), to: inputFormat)
     }
 
-    /// 入力の用意（生音声を開く）。`LiveRecordingSession`が収録の記録を書いた後、文字起こしを始める前に呼ぶ
+    /// 入力の用意（`.push`は生音声を開く、`.tail`は読み手を作る）。
+    /// `LiveRecordingSession`が収録の記録を書いた後、文字起こしを始める前に呼ぶ
     public func open() throws {
         guard phase == .idle else { throw SourceLaneError.notIdle }
         switch configuration.inputMode {
@@ -129,6 +155,12 @@ public actor SourceLane {
             let writer = try RawAudioWriter(directory: configuration.captureDirectory, source: source)
             writer.noteDevice(configuration.inputDevice)
             self.writer = writer
+        case .tail(let pcmURL, let metaURL, let startAtEnd):
+            let firstSample = startAtEnd ? PCMTailReader.sampleCount(of: pcmURL) : 0
+            self.pcmURL = pcmURL
+            tailPCM = PCMTailReader(url: pcmURL, startSample: firstSample)
+            tailMeta = MetaTailReader(url: metaURL)
+            locator = LivePieceLocator(firstSample: firstSample)
         }
         phase = .opened
     }
@@ -141,6 +173,14 @@ public actor SourceLane {
         phase = .running
         forwardTask = Task {
             for await output in outputs { await self.accept(output) }
+        }
+        if tailPCM != nil {
+            pollTask = Task {
+                while !Task.isCancelled {
+                    await self.pollOnce()
+                    try? await Task.sleep(for: Self.pollInterval)
+                }
+            }
         }
     }
 
@@ -192,8 +232,11 @@ public actor SourceLane {
     public func rollback(to checkpoint: RawAudioCheckpoint) {
         guard let writer else { return }
         do {
+            try rollbackFault?()
             try writer.rollback(to: checkpoint)
         } catch {
+            // 戻せないままの続きの書き込みが成功した時に、`recovered`を伝えられるようにする
+            writeFailing = true
             emit(.failure(LiveFailure(operation: .rawAudio(source), message: "生音声を書き直す位置へ戻せません: \(error)")))
         }
     }
@@ -219,6 +262,11 @@ public actor SourceLane {
         phase = .stopping
         // 流している最中の音声を、finishの前に流し終える
         while isFeeding { try? await Task.sleep(for: .milliseconds(5)) }
+        if pollTask != nil {
+            await stopPolling()
+            // 読む繰り返しを止めるまでにcapture-daemonが書いた分も、finishの前に流す
+            await pollOnce()
+        }
         do {
             try await transcriber.finish()
         } catch {
@@ -239,6 +287,7 @@ public actor SourceLane {
         case .opened:
             break
         case .running, .stopping:
+            await stopPolling()
             await transcriber.cancel()
             await forwardTask?.value
             forwardTask = nil
@@ -250,6 +299,48 @@ public actor SourceLane {
     private func closeWriter() {
         writer?.close()
         writer = nil
+        tailPCM = nil
+        tailMeta = nil
+    }
+
+    private func stopPolling() async {
+        pollTask?.cancel()
+        await pollTask?.value
+        pollTask = nil
+    }
+
+    // MARK: - `.tail`の入力
+
+    /// 生音声の新しいsampleを文字起こしへ渡し、時刻の記録（anchor・device）を`locator`へ足す
+    private func pollOnce() async {
+        guard let tailPCM, let tailMeta else { return }
+        let samples: [Float]
+        do {
+            samples = try tailPCM.readNew()
+        } catch {
+            report("ライブの文字起こしで生音声を読めません: \(error)")
+            return
+        }
+        // 書き手はsampleより先にそのanchorを書くため、sampleを読んだ後にmetaを読めば時刻が揃う。
+        // metaを読めなくても、読んだsampleは文字起こしへ渡す
+        do {
+            for line in try tailMeta.readNew() {
+                locator.timeline.apply(line)
+            }
+        } catch {
+            report("ライブの文字起こしで時刻の記録を読めません: \(error)")
+        }
+        guard !samples.isEmpty else { return }
+        do {
+            let converted = try converter.convert(try PCMBuffer.make(samples: samples, format: PCMBuffer.captureFormat()))
+            let frames = AVAudioFramePosition(converted.frameLength)
+            await transcriber.feed(converted, at: fedFrames)
+            fedFrames += frames
+        } catch {
+            // 渡せなかった分も数え、以後の発話の時刻とsampleの対応を保つ（入力は生音声と同じsample rate）
+            fedFrames += AVAudioFramePosition(samples.count)
+            report("ライブの文字起こしへ生音声を渡せません: \(error)")
+        }
     }
 
     // MARK: - 文字起こしの出力
@@ -280,6 +371,7 @@ public actor SourceLane {
 
     private func acceptPrimary(id: UUID, candidate: FusionCandidate) async {
         guard !candidate.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        // `.push`の時刻対応は書き手が持つ。`.tail`は`pollOnce`が足している
         if let writer { locator.timeline = writer.timeline }
         guard let location = locator.locate(startMS: candidate.startMS, endMS: candidate.endMS) else {
             // 本文は端末の外へ出るlog（診断の取り出し）に残さない
@@ -287,7 +379,6 @@ public actor SourceLane {
             return
         }
         located[id] = location
-        let pcmURL = CaptureSessionPaths.pcmURL(sessionDirectory: configuration.captureDirectory, source: source)
         let level: Double
         do {
             level = AudioLevel.dbfs(try PCMTailReader.samples(in: location.samples, of: pcmURL))

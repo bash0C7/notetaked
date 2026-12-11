@@ -84,6 +84,8 @@ public actor LiveRecordingSession {
     private let inboxContinuation: AsyncStream<(source: Source, event: SourceLane.Event)>.Continuation
 
     private var phase = Phase.idle
+    /// 落ちた後に引き継ぐ収録。`session` / `device`は書き込み済みなので足さない
+    private var resumed = false
     private var reconciler = Reconciler()
     /// 合成の結果を待っている発話の台帳。収録ごとに持つので、閉じる途中の収録同士で混ざらない
     private var fusion = LiveFusion()
@@ -92,6 +94,7 @@ public actor LiveRecordingSession {
     private var waiting: Set<UUID> = []
     /// `error`で伝えて、まだ`recovered`を伝えていない操作
     private var failing: Set<LiveOperation> = []
+    private var revisionWriteFault: (@Sendable () throws -> Void)?
     private var consumer: Task<Void, Never>?
     private var drainTask: Task<Void, Never>?
 
@@ -113,8 +116,18 @@ public actor LiveRecordingSession {
         (inbox, inboxContinuation) = AsyncStream.makeStream()
     }
 
-    /// 収録を始める。出力ファイルへ収録の記録を書き、各laneの生音声を開き、文字起こしを始める。
-    /// 失敗したら書きかけの収録を閉じて投げる（`events`も閉じる）
+    /// 落ちる前から続いている収録を引き継ぐ。`begin()`の前に呼ぶ。`begin()`は`session` / `device`を書かず
+    /// （もう書いてある）、発話の統合とseqは渡された続きから始まる
+    public func restore(reconciler: Reconciler, seq: Int) throws {
+        guard phase == .idle else { throw LiveRecordingSessionError.notIdle }
+        resumed = true
+        self.reconciler = reconciler
+        self.seq = seq
+    }
+
+    /// 収録を始める。出力ファイルへ収録の記録を書き、各laneの入力を開き、文字起こしを始める。
+    /// 失敗したら書きかけの収録を閉じて投げる（`events`も閉じる）。
+    /// `archive`は他の収録と共有してよいが、同時に2つの収録を開かない（先の収録の`stop()`を終えてから、次の`begin()`）
     public func begin() async throws {
         guard phase == .idle else { throw LiveRecordingSessionError.notIdle }
         let configuration = self.configuration
@@ -122,16 +135,18 @@ public actor LiveRecordingSession {
         await archive.begin(prefix: configuration.prefix, in: configuration.outputDirectory, livePlatform: configuration.platform)
         do {
             try FileManager.default.createDirectory(at: configuration.outputDirectory, withIntermediateDirectories: true)
-            try await archive.appendLive(
-                .session(SessionRecord(id: configuration.prefix, started: startedMS, owner: configuration.owner)))
-            try await archive.appendLive(
-                .device(
-                    DeviceRecord(
-                        device: configuration.deviceID, deviceName: configuration.deviceName, owner: configuration.owner,
-                        platform: configuration.platform, offsetMS: 0)))
+            if !resumed {
+                try await archive.appendLive(
+                    .session(SessionRecord(id: configuration.prefix, started: startedMS, owner: configuration.owner)))
+                try await archive.appendLive(
+                    .device(
+                        DeviceRecord(
+                            device: configuration.deviceID, deviceName: configuration.deviceName,
+                            owner: configuration.owner, platform: configuration.platform, offsetMS: 0)))
+            }
             for lane in lanes { try await lane.open() }
             // 収録後の確定（L3）と、落ちた後の続きが、出力先と端末・ownerを辿るための記録（Macのserveが書く`session.json`と同じ）
-            if let directory = configuration.sessionInfoDirectory {
+            if let directory = configuration.sessionInfoDirectory, !resumed {
                 try JSONFile.write(
                     CaptureSessionInfo(
                         outputDirectory: configuration.outputDirectory.path, device: configuration.deviceID,
@@ -194,9 +209,21 @@ public actor LiveRecordingSession {
         await lane(source)?.setWriteFault(fault)
     }
 
-    /// nilは、laneが1本の収録のその1本。複数あるのに指さなければnil
+    func setRollbackFault(_ fault: (@Sendable () throws -> Void)?, source: Source? = nil) async {
+        await lane(source)?.setRollbackFault(fault)
+    }
+
+    /// テストが、収録中の合成の結果の書き込みの失敗を起こすための差し込み口
+    func setRevisionWriteFault(_ fault: (@Sendable () throws -> Void)?) {
+        revisionWriteFault = fault
+    }
+
+    /// nilは、laneが1本の収録のその1本。複数あるのに指さない呼び出しは、音声を黙って捨てることになるので止める
     private func lane(_ source: Source?) -> SourceLane? {
-        guard let source else { return lanes.count == 1 ? lanes[0] : nil }
+        guard let source else {
+            precondition(lanes.count == 1, "laneが複数ある収録の入力には、sourceを指す")
+            return lanes[0]
+        }
         return lanes.first { $0.source == source }
     }
 
@@ -220,7 +247,7 @@ public actor LiveRecordingSession {
         do {
             try await archive.endCurrent(endedMS: Self.ms(configuration.now()))
         } catch {
-            fail(.appendLive, "収録の終了を書けません: \(error)")
+            fail(.endRecording, "収録の終了を書けません: \(error)")
         }
         drainTask = Task { await self.drainFusion() }
     }
@@ -268,7 +295,8 @@ public actor LiveRecordingSession {
         seq += 1
         let segment = Segment(
             id: piece.id, session: configuration.prefix, seq: seq, device: configuration.deviceID,
-            deviceName: configuration.deviceName, owner: configuration.owner, platform: configuration.platform,
+            deviceName: configuration.deviceName, owner: lane(source)?.owner ?? configuration.owner,
+            platform: configuration.platform,
             source: source, input: piece.input, start: piece.startMS, end: piece.endMS, text: piece.text,
             confidence: piece.confidence, levelDBFS: piece.levelDBFS, direction: piece.direction, clockOffsetMS: 0,
             receivedAt: Self.ms(configuration.now()))
@@ -279,6 +307,7 @@ public actor LiveRecordingSession {
             return
         }
         succeeded(.appendLive)
+        succeeded(.fusionWrite)
         fusion.register(id: piece.id, l1Text: piece.text)
         for utterance in reconciler.apply(.segment(segment)) {
             continuation.yield(.utterance(utterance))
@@ -322,7 +351,11 @@ public actor LiveRecordingSession {
                 try await archive.applyRevisions([revision], prefix: configuration.prefix, in: configuration.outputDirectory)
             } else {
                 do {
+                    try revisionWriteFault?()
                     try await archive.appendLive(.revision(revision))
+                    // 収録中の書き込みの成功。`appendLive`の失敗も、この成功で戻る（Macは同じ書き込み先のkeyで伝える）
+                    succeeded(.fusionWrite)
+                    succeeded(.appendLive)
                 } catch SessionArchiveError.recording {
                     // 待つ間に収録が閉じた
                     try await archive.applyRevisions(
@@ -330,7 +363,11 @@ public actor LiveRecordingSession {
                 }
             }
         } catch {
-            continuation.yield(.log("合成の結果を書けません（L1のまま）: \(error)"))
+            if phase == .closed {
+                continuation.yield(.log("合成の結果を書けません（L1のまま）: \(error)"))
+            } else {
+                fail(.fusionWrite, "合成の結果を書けません（L1のまま）: \(error)")
+            }
             return
         }
         if let utterance = fusion.applied(revision, to: &reconciler) {

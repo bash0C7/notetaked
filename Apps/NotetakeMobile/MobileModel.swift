@@ -292,7 +292,11 @@ final class MobileModel {
         case .log(let message):
             Diag.log("watch live: \(message)")
         case .error(let failure):
-            lastError = failure.message
+            if failure.operation == .fusionWrite {
+                Diag.log("watch live: \(failure.message)")
+            } else {
+                lastError = failure.message
+            }
         }
     }
 
@@ -708,7 +712,12 @@ final class MobileModel {
         case .log(let message):
             Diag.log("live: \(message)")
         case .error(let failure):
-            lastError = failure.message
+            // 合成の結果を書けなくても発話はL1で残るので、画面のエラーにせずlogにとどめる
+            if failure.operation == .fusionWrite {
+                Diag.log("live: \(failure.message)")
+            } else {
+                lastError = failure.message
+            }
         case .recovered:
             break
         }

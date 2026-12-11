@@ -78,13 +78,15 @@ final class LiveRecordingSessionTests: XCTestCase {
                 source: source, captureDirectory: captureDirectory,
                 inputDevice: source == .system
                     ? .system : InputDevice(name: "マイク", uid: "mic", spatial: false),
-                priority: source == .mic ? .mic : .watch),
+                owner: source == .system ? "相手側" : nil, priority: source == .mic ? .mic : .watch),
             transcriber: transcriber)
         return LaneRig(source: source, speech: speech, dictation: dictation, lane: lane)
     }
 
     private func makeRig(
-        prefix: String, sources: [Source], fusion: FusionService, drainTimeout: Duration = .seconds(5)
+        prefix: String, sources: [Source], fusion: FusionService, drainTimeout: Duration = .seconds(5),
+        archive: SessionArchive = SessionArchive(), restoring: (reconciler: Reconciler, lastSeq: Int)? = nil,
+        read: Bool = true
     ) async throws -> Rig {
         let documents = root.appendingPathComponent("Documents", isDirectory: true)
         let captureDirectory = root.appendingPathComponent("capture/\(prefix)", isDirectory: true)
@@ -94,11 +96,12 @@ final class LiveRecordingSessionTests: XCTestCase {
             configuration: .init(
                 prefix: prefix, outputDirectory: documents, sessionInfoDirectory: captureDirectory,
                 deviceID: "dev-1", deviceName: "テスト端末", owner: "私", drainTimeout: drainTimeout),
-            lanes: laneRigs.map(\.lane), archive: SessionArchive(), fusion: fusion)
+            lanes: laneRigs.map(\.lane), archive: archive, fusion: fusion)
+        if let restoring { try await session.restore(reconciler: restoring.reconciler, seq: restoring.lastSeq) }
         try await session.begin()
         let log = EventLog()
         let stream = session.events
-        Task { await log.run(stream) }
+        if read { Task { await log.run(stream) } }
         return Rig(
             session: session, lanes: Dictionary(uniqueKeysWithValues: laneRigs.map { ($0.source, $0) }), log: log,
             documents: documents, prefix: prefix)
@@ -295,5 +298,287 @@ final class LiveRecordingSessionTests: XCTestCase {
                 configuration: configuration, lanes: twins, archive: SessionArchive(),
                 fusion: FusionService(model: { nil }))
         ) { XCTAssertEqual($0 as? LiveRecordingSessionError, .duplicateSource(.mic)) }
+    }
+
+    // MARK: - Macの組み立て（tailの2 lane・引き継ぎ・共有のarchive）
+
+    private static func layers(of events: [LiveRecordingEvent]) -> [Layer] {
+        events.compactMap { event -> Layer? in
+            if case .utterance(let u) = event { u.layer } else { nil }
+        }
+    }
+
+    func testEachLanesSegmentsCarryThatLanesOwner() async throws {
+        let rig = try await makeRig(
+            prefix: "2026-12-11_153045-mac", sources: [.mic, .system], fusion: FusionService(model: { nil }))
+        await speak(rig, .mic, "マイクの話", index: 0)
+        await speak(rig, .system, "システムの話", index: 0)
+        _ = await rig.log.waitUntil { events in
+            events.filter { if case .utterance = $0 { true } else { false } }.count == 2
+        }
+        await rig.session.stop()
+        await rig.session.settled()
+
+        let segments = try rig.segments
+        XCTAssertEqual(segments.filter { $0.source == .mic }.map(\.owner), ["私"], "laneが持たなければ、収録のowner")
+        XCTAssertEqual(segments.filter { $0.source == .system }.map(\.owner), ["相手側"], "Macのsystem音声は相手側")
+    }
+
+    func testAResumedRecordingContinuesTheSeqWithoutWritingSessionAndDeviceAgain() async throws {
+        let prefix = "2026-12-11_153045-mac"
+        let first = try await makeRig(prefix: prefix, sources: [.mic], fusion: FusionService(model: { nil }))
+        await speak(first, .mic, "一つ目", index: 0)
+        await speak(first, .mic, "二つ目", index: 1)
+        _ = await first.log.waitUntil { events in
+            events.filter { if case .utterance = $0 { true } else { false } }.count == 2
+        }
+        // 落ちた（session_endが無い）
+        await first.session.abort()
+
+        let records = try await SessionArchive().readRecords(prefix: prefix, in: first.documents)
+        let restored = Reconciler.restore(from: records, device: "dev-1")
+        XCTAssertEqual(restored.lastSeq, 2)
+        let second = try await makeRig(
+            prefix: prefix, sources: [.mic], fusion: FusionService(model: { nil }), restoring: restored)
+        await speak(second, .mic, "三つ目", index: 2)
+        _ = await second.log.waitUntil { events in
+            events.contains { if case .utterance = $0 { true } else { false } }
+        }
+        await second.session.stop()
+        await second.session.settled()
+
+        let all = try second.records()
+        XCTAssertEqual(all.filter { if case .session = $0 { true } else { false } }.count, 1)
+        XCTAssertEqual(all.filter { if case .device = $0 { true } else { false } }.count, 1)
+        XCTAssertEqual(try second.segments.map(\.seq), [1, 2, 3], "引き継いだ続きから数える")
+        XCTAssertEqual(try second.sessionEndCount, 1)
+    }
+
+    func testEventsProducedBeforeTheConsumerStartsAreKeptInOrderSoTheStatusCanGoFirst() async throws {
+        let rig = try await makeRig(
+            prefix: "2026-12-11_153045-mac", sources: [.mic], fusion: FusionService(model: { nil }), read: false)
+        await speak(rig, .mic, "先に出た発話", index: 0)
+        // 受け取りを始める前に、発話は保存まで終わっている
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline, try rig.segments.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(try rig.segments.map(\.text), ["先に出た発話"])
+        await rig.session.stop()
+        await rig.session.settled()
+
+        var events: [LiveRecordingEvent] = []
+        for await event in rig.session.events { events.append(event) }
+        XCTAssertEqual(Self.layers(of: events), [.L1], "後から読み始めても、発話は失われない")
+    }
+
+    func testLateFusionResultsOfAStoppedRecordingArriveAsL2UtterancesAfterItsL1Ones() async throws {
+        let model = FakeFusionModel(gateOpen: false) { FusionReply(text: $0.primary.text + "。", basis: .speech) }
+        let rig = try await makeRig(
+            prefix: "2026-12-11_153045-mac", sources: [.mic], fusion: FusionService(model: { model }))
+        await speak(rig, .mic, "最後の発話", index: 0)
+        await model.waitForCalls(1)
+
+        // 合成を待たずに閉じる。閉じた後に届いたL2は、同じidの発話の送り直しとして流れる
+        await rig.session.stop()
+        await model.openGate()
+        let lateArrived = await rig.log.waitUntil { events in
+            events.contains { if case .utterance(let u) = $0 { u.layer == .L2 } else { false } }
+        }
+        await rig.session.settled()
+
+        XCTAssertTrue(lateArrived)
+        let events = await rig.log.events
+        XCTAssertEqual(Self.layers(of: events), [.L1, .L2])
+    }
+
+    func testRotatingOnOneSharedArchiveKeepsEachRecordingsLateResultInItsOwnFile() async throws {
+        let model = FakeFusionModel(gateOpen: false) { FusionReply(text: $0.primary.text + "。", basis: .speech) }
+        let shared = FusionService(model: { model })
+        let archive = SessionArchive()
+        let old = try await makeRig(
+            prefix: "2026-12-11_153045-mac", sources: [.mic, .system], fusion: shared, archive: archive)
+        await speak(old, .mic, "旧収録のマイク", index: 0)
+        await model.waitForCalls(1)
+
+        // 区切り: 旧収録を閉じ終えてから、同じarchiveで新収録を始める（FinalizeQueueが見るcurrentPrefixは、その間だけ無い）
+        await old.session.stop()
+        let betweenPrefix = await archive.currentPrefix
+        let new = try await makeRig(
+            prefix: "2026-12-11_153100-mac", sources: [.mic, .system], fusion: shared, archive: archive)
+        let newPrefix = await archive.currentPrefix
+        await speak(new, .system, "新収録のシステム", index: 0)
+        try await Task.sleep(for: .milliseconds(100))
+        await model.openGate()
+        await old.session.settled()
+        let oldRevisionLanded = try old.revisions.map(\.text)
+        await new.session.stop()
+        await new.session.settled()
+
+        XCTAssertNil(betweenPrefix)
+        XCTAssertEqual(newPrefix, new.prefix)
+        XCTAssertEqual(oldRevisionLanded, ["旧収録のマイク。"], "新収録が始まった後でも、旧収録の遅れた結果は旧収録へ入る")
+        XCTAssertEqual(try new.revisions.map(\.text), ["新収録のシステム。"])
+        XCTAssertEqual(try old.segments.map(\.seq), [1])
+        XCTAssertEqual(try new.segments.map(\.seq), [1], "seqは収録ごとに1から")
+        XCTAssertEqual(try old.sessionEndCount, 1)
+        XCTAssertEqual(try new.sessionEndCount, 1)
+        let finalPrefix = await archive.currentPrefix
+        XCTAssertNil(finalPrefix)
+    }
+
+    func testAResultThatArrivesAfterTheWaitWasGivenUpIsNotAccepted() async throws {
+        let model = FakeFusionModel(gateOpen: false) { FusionReply(text: $0.primary.text + "。", basis: .speech) }
+        let rig = try await makeRig(
+            prefix: "2026-12-11_153045-mac", sources: [.mic], fusion: FusionService(model: { model }),
+            drainTimeout: .milliseconds(100))
+        await speak(rig, .mic, "modelの中の発話", index: 0)
+        await model.waitForCalls(1)
+
+        await rig.session.stop()
+        await rig.session.settled()
+        await model.openGate()
+        try await Task.sleep(for: .milliseconds(200))
+
+        XCTAssertTrue(try rig.revisions.isEmpty, "待ちを締め切った後に届いた結果は、閉じた収録へ足さない（L3が合成し直す）")
+        let events = await rig.log.events
+        XCTAssertEqual(Self.layers(of: events), [.L1], "締め切った後の結果は、表示へも送り直さない")
+        XCTAssertTrue(
+            events.contains { if case .log(let m) = $0 { m.contains("間に合わなかった") } else { false } },
+            "待ちの上限を過ぎたことはlogに残る")
+        let final = try String(contentsOf: rig.documents.appendingPathComponent("\(rig.prefix).final.md"), encoding: .utf8)
+        XCTAssertTrue(final.contains("modelの中の発話") && !final.contains("modelの中の発話。"))
+    }
+
+    func testResultsThatFinishInTimeAreWrittenBeforeSettledReturns() async throws {
+        let model = appending()
+        let rig = try await makeRig(
+            prefix: "2026-12-11_153045-mac", sources: [.mic], fusion: FusionService(model: { model }))
+        await speak(rig, .mic, "間に合う発話", index: 0)
+        await model.waitForCalls(1)
+        await rig.session.stop()
+        await rig.session.settled()
+
+        XCTAssertEqual(try rig.revisions.map(\.text), ["間に合う発話。"])
+    }
+
+    func testAFailureToWriteAFusionResultWhileRecordingIsAnErrorWithItsOwnKeyAndRecoversOnTheNextWrite() async throws {
+        let model = appending()
+        let rig = try await makeRig(
+            prefix: "2026-12-11_153045-mac", sources: [.mic], fusion: FusionService(model: { model }))
+        await rig.session.setRevisionWriteFault { throw CocoaError(.fileWriteOutOfSpace) }
+        await speak(rig, .mic, "書けない合成", index: 0)
+        let failed = await rig.log.waitUntil { events in
+            events.contains { if case .error = $0 { true } else { false } }
+        }
+        await rig.session.setRevisionWriteFault(nil)
+        await speak(rig, .mic, "書ける合成", index: 1)
+        let recovered = await rig.log.waitUntil { events in
+            events.contains { if case .recovered = $0 { true } else { false } }
+        }
+        await rig.session.stop()
+        await rig.session.settled()
+
+        XCTAssertTrue(failed)
+        XCTAssertTrue(recovered)
+        let errors = await rig.log.errors
+        XCTAssertEqual(errors.map(\.operation), [.fusionWrite])
+        XCTAssertEqual(errors.first?.operation.serveOperation, .appendLive, "Macは収録の記録の書き込みの失敗のkeyで伝える")
+        let recoveries = await rig.log.recovered
+        XCTAssertEqual(recoveries, [.fusionWrite])
+        XCTAssertEqual(try rig.revisions.map(\.text), ["書ける合成。"], "書けなかった結果はL1のまま")
+        XCTAssertFalse(errors.contains { $0.message.contains("書けない合成") }, "本文はerrorの文へ入れない")
+    }
+
+    func testAFailedSecondLaneStartAbortsTheLaneThatAlreadyStartedAndClosesTheArchive() async throws {
+        let archive = SessionArchive()
+        let documents = root.appendingPathComponent("Documents", isDirectory: true)
+        let captureDirectory = root.appendingPathComponent("capture/p", isDirectory: true)
+        try FileManager.default.createDirectory(at: captureDirectory, withIntermediateDirectories: true)
+        let mic = try makeLane(source: .mic, captureDirectory: captureDirectory)
+        let system = try makeLane(source: .system, captureDirectory: captureDirectory)
+        await system.speech.setStartError(CocoaError(.fileReadUnknown))
+        let session = try LiveRecordingSession(
+            configuration: .init(
+                prefix: "2026-12-11_153045-mac", outputDirectory: documents, deviceID: "d", deviceName: "n", owner: "私"),
+            lanes: [mic.lane, system.lane], archive: archive, fusion: FusionService(model: { nil }))
+
+        do {
+            try await session.begin()
+            XCTFail("2本目のlaneが始められないので、beginは投げる")
+        } catch {}
+
+        let micCancelled = await mic.speech.cancelled
+        XCTAssertTrue(micCancelled, "始めた1本目は打ち切る")
+        let current = await archive.currentPrefix
+        XCTAssertNil(current, "書きかけの収録は閉じる")
+        var drained = 0
+        for await _ in session.events { drained += 1 }
+        XCTAssertEqual(drained, 0, "eventsは閉じている")
+        let sessionEnd = try? String(
+            contentsOf: documents.appendingPathComponent("2026-12-11_153045-mac.timed.jsonl"), encoding: .utf8)
+        XCTAssertFalse(sessionEnd?.contains("session_end") ?? false, "始められなかった収録にsession_endは書かない")
+        do {
+            try await session.begin()
+            XCTFail("失敗した収録は始め直せない")
+        } catch {
+            XCTAssertEqual(error as? LiveRecordingSessionError, .notIdle)
+        }
+    }
+
+    func testStoppingWhileFeedingTwoLanesKeepsExactlyTheAcceptedAudioOnDisk() async throws {
+        let rig = try await makeRig(
+            prefix: "2026-12-11_153045-mac", sources: [.mic, .system], fusion: FusionService(model: { nil }))
+        let chunk = 1_600
+        let session = rig.session
+        let feeders = [Source.mic, .system].map { source in
+            Task { () -> Int in
+                var accepted = 0
+                for index in 0..<200 {
+                    if await session.feed(
+                        samples: [Float](repeating: 0.1, count: chunk), bufferStartMS: 1_000_000 + Int64(index) * 100,
+                        source: source) != nil
+                    {
+                        accepted += 1
+                    }
+                }
+                return accepted
+            }
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        await session.stop()
+        await session.settled()
+        var acceptedBySource: [Source: Int] = [:]
+        for (source, feeder) in zip([Source.mic, .system], feeders) { acceptedBySource[source] = await feeder.value }
+
+        for source in [Source.mic, .system] {
+            let pcm = root.appendingPathComponent("capture/\(rig.prefix)/\(source.rawValue).pcm")
+            let onDisk = CapturePCM.decode(try Data(contentsOf: pcm)).count
+            XCTAssertEqual(onDisk, (acceptedBySource[source] ?? 0) * chunk, "\(source)は、受け付けた音声だけが過不足なく残る")
+        }
+        XCTAssertEqual(try rig.sessionEndCount, 1)
+    }
+
+    func testAFailureToRewindRawAudioIsReportedAndRecoversWhenTheNextWriteSucceeds() async throws {
+        let rig = try await makeRig(
+            prefix: "2026-12-11_153045-mac", sources: [.mic], fusion: FusionService(model: { nil }))
+        await rig.session.feed(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_000_000)
+        let taken = await rig.session.checkpoint()
+        let checkpoint = try XCTUnwrap(taken)
+        await rig.session.setRollbackFault({ throw CocoaError(.fileWriteOutOfSpace) })
+        await rig.session.rollback(to: checkpoint)
+        let failed = await rig.log.waitUntil { !$0.isEmpty }
+        await rig.session.setRollbackFault(nil)
+        await rig.session.feed(samples: [Float](repeating: 0.1, count: 16_000), bufferStartMS: 1_001_000)
+        let recovered = await rig.log.waitUntil { events in
+            events.contains { if case .recovered = $0 { true } else { false } }
+        }
+        await rig.session.stop()
+        await rig.session.settled()
+
+        XCTAssertTrue(failed)
+        XCTAssertTrue(recovered)
+        let errors = await rig.log.errors
+        XCTAssertEqual(errors.map(\.operation), [.rawAudio(.mic)])
+        let recoveries = await rig.log.recovered
+        XCTAssertEqual(recoveries, [.rawAudio(.mic)])
     }
 }
