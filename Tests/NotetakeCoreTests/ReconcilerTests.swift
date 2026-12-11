@@ -181,3 +181,131 @@ private func seg(
     #expect(restored.lastSeq == 7)
     #expect(restored.reconciler.utterances.count == 2)
 }
+
+// MARK: - revision
+
+private func revision(_ id: UUID, _ layer: Layer, _ text: String, basis: String? = nil, kept: String? = nil) -> Record {
+    .revision(RevisionRecord(segment: id, layer: layer, text: text, basis: basis, kept: kept))
+}
+
+@Test func revisionReplacesUtteranceTextAndLayer() {
+    let id = UUID()
+    var r = Reconciler()
+    r.apply(seg(id: id, device: "mac1", start: 0, end: 1000, text: "きょうわはれ"))
+    let changed = r.apply(revision(id, .L2, "今日は晴れ", basis: "mixed"))
+    #expect(changed.count == 1)
+    #expect(r.utterances[0].text == "今日は晴れ")
+    #expect(r.utterances[0].layer == .L2)
+    #expect(r.utterances[0].l1Text == "きょうわはれ")
+}
+
+@Test func liveSegmentIsL1WithoutRevision() {
+    var r = Reconciler()
+    r.apply(seg(device: "mac1", start: 0, end: 1000, text: "こんにちは"))
+    #expect(r.utterances[0].layer == .L1)
+    #expect(r.utterances[0].l1Text == nil)
+}
+
+@Test func revisionOfUnknownSegmentIsIgnored() {
+    var r = Reconciler()
+    r.apply(seg(device: "mac1", start: 0, end: 1000, text: "こんにちは"))
+    let changed = r.apply(revision(UUID(), .L2, "別の文"))
+    #expect(changed.isEmpty)
+    #expect(r.utterances[0].text == "こんにちは")
+}
+
+@Test func laterRevisionWinsOverEarlier() {
+    let id = UUID()
+    var r = Reconciler()
+    r.apply(seg(id: id, device: "mac1", start: 0, end: 1000, text: "ろーまじ"))
+    r.apply(revision(id, .L2, "L2の文"))
+    r.apply(revision(id, .L3, "L3の文"))
+    #expect(r.utterances[0].text == "L3の文")
+    #expect(r.utterances[0].layer == .L3)
+    #expect(r.utterances[0].l1Text == "ろーまじ")
+}
+
+@Test func keptRevisionWithSameTextLeavesNoMark() {
+    let id = UUID()
+    var r = Reconciler()
+    r.apply(seg(id: id, device: "mac1", start: 0, end: 1000, text: "そのまま"))
+    r.apply(revision(id, .L2, "そのまま", kept: "rejected"))
+    #expect(r.utterances[0].text == "そのまま")
+    #expect(r.utterances[0].layer == .L2)
+    #expect(r.utterances[0].l1Text == nil)
+}
+
+@Test func revisionBackToL1TextClearsMark() {
+    let id = UUID()
+    var r = Reconciler()
+    r.apply(seg(id: id, device: "mac1", start: 0, end: 1000, text: "元の文"))
+    r.apply(revision(id, .L2, "直した文"))
+    r.apply(revision(id, .L3, "元の文"))
+    #expect(r.utterances[0].l1Text == nil)
+}
+
+@Test func emptyOrL1RevisionIsIgnored() {
+    let id = UUID()
+    var r = Reconciler()
+    r.apply(seg(id: id, device: "mac1", start: 0, end: 1000, text: "元の文"))
+    #expect(r.apply(revision(id, .L2, "  ")).isEmpty)
+    #expect(r.apply(revision(id, .L1, "別")).isEmpty)
+    #expect(r.utterances[0].text == "元の文")
+}
+
+@Test func foldAppliesRevisionOfProvisionalSegment() {
+    let id = UUID()
+    let records = [seg(id: id, device: "mac1", start: 0, end: 1000, text: "ろーまじ"), revision(id, .L2, "直した")]
+    #expect(Reconciler.fold(records).map(\.text) == ["直した"])
+}
+
+@Test func revisionRecordRoundTripsThroughJSON() throws {
+    let id = UUID()
+    let record = revision(id, .L2, "文", basis: "speech")
+    let line = try NDJSON.encode(record)
+    #expect(line.contains("\"t\":\"revision\""))
+    #expect(line.contains("\"layer\":\"L2\""))
+    #expect(try NDJSON.decode(line) == record)
+    let kept = revision(id, .L2, "文", kept: "failed: timeout")
+    #expect(try NDJSON.decode(try NDJSON.encode(kept)) == kept)
+}
+
+@Test func legacySegmentWithoutLayerDecodesAsL1() throws {
+    let id = UUID()
+    let modern = try NDJSON.encode(seg(id: id, device: "mac1", start: 0, end: 1000, text: "旧"))
+    let legacy = modern.replacingOccurrences(of: ",\"layer\":\"L1\"", with: "")
+    #expect(!legacy.contains("layer"))
+    guard case .segment(let decoded) = try NDJSON.decode(legacy) else {
+        Issue.record("segではない")
+        return
+    }
+    #expect(decoded.layer == .L1)
+    #expect(decoded.text == "旧")
+}
+
+// MARK: - LiveUtterances
+
+private func utterance(_ id: UUID, start: Int64, text: String) -> Utterance {
+    var r = Reconciler()
+    r.apply(seg(id: id, device: "mac1", start: start, end: start + 1000, text: text))
+    return r.utterances[0]
+}
+
+@Test func liveUpsertOverwritesSameIdAndAppendsNew() {
+    let a = UUID(), b = UUID()
+    var list: [Utterance] = []
+    LiveUtterances.upsert(utterance(a, start: 0, text: "L1"), into: &list)
+    LiveUtterances.upsert(utterance(b, start: 5000, text: "次"), into: &list)
+    LiveUtterances.upsert(utterance(a, start: 0, text: "L2"), into: &list)
+    #expect(list.map(\.text) == ["L2", "次"])
+    #expect(list.count == 2)
+}
+
+@Test func liveUpsertKeepsStartOrderAndArrivalOrderOnTies() {
+    let a = UUID(), b = UUID(), c = UUID()
+    var list: [Utterance] = []
+    LiveUtterances.upsert(utterance(a, start: 3000, text: "後"), into: &list)
+    LiveUtterances.upsert(utterance(b, start: 1000, text: "先1"), into: &list)
+    LiveUtterances.upsert(utterance(c, start: 1000, text: "先2"), into: &list)
+    #expect(list.map(\.text) == ["先1", "先2", "後"])
+}

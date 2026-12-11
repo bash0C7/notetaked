@@ -23,6 +23,8 @@ public struct Reconciler: Sendable {
             return applySpeakerMerge(merge)
         case .segment(let seg):
             return applySegment(seg)
+        case .revision(let revision):
+            return applyRevision(revision)
         }
     }
 
@@ -81,6 +83,21 @@ public struct Reconciler: Sendable {
         return current
     }
 
+    // MARK: - revision
+
+    /// 発話の文を差し替える。対象が無い改訂・L1の改訂・空の文は捨てる。
+    /// 文が元のL1の文へ戻る改訂では`l1Text`を外し、印が残らないようにする
+    private mutating func applyRevision(_ revision: RevisionRecord) -> [Utterance] {
+        guard revision.layer != .L1 else { return [] }
+        guard !revision.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        guard let i = utterances.firstIndex(where: { $0.sources.contains(revision.segment) }) else { return [] }
+        let original = utterances[i].l1Text ?? utterances[i].text
+        utterances[i].l1Text = revision.text == original ? nil : original
+        utterances[i].text = revision.text
+        utterances[i].layer = revision.layer
+        return [utterances[i]]
+    }
+
     // MARK: - segment
 
     private mutating func applySegment(_ seg: Segment) -> [Utterance] {
@@ -108,6 +125,7 @@ public struct Reconciler: Sendable {
             sources: [seg.id],
             devices: [seg.device],
             direction: seg.direction,
+            layer: seg.layer,
             locationInput: seg.input.name,
             locationPlatform: seg.platform,
             locationSource: seg.source,

@@ -202,6 +202,13 @@ private struct UtteranceRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text(utterance.text)
+            if utterance.l1Text != nil {
+                Image(systemName: "sparkles")
+                    .font(.caption)
+                    .foregroundStyle(.tint)
+                    .help("端末上のLLMが直した文（直す前: \(utterance.l1Text ?? "")）")
+                    .accessibilityLabel("直した文")
+            }
         }
     }
 }

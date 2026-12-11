@@ -191,3 +191,37 @@ import Testing
         #expect(try event.encodedLine(atMS: 5).contains("\"t\":5"))
     }
 }
+
+@Test func utteranceEventCarriesLayerAndRevisedMark() throws {
+    var utterance = Utterance(
+        id: UUID(), start: 0, end: 1_000, speakerID: nil, speaker: "Bash", text: "直した文", confidence: nil,
+        source: .mic, platform: .mac, ownerLabel: "bash", input: "マイク", sources: [UUID()], devices: ["mac-1"],
+        direction: nil, layer: .L2, l1Text: "なおすまえ",
+        locationInput: "マイク", locationPlatform: .mac, locationSource: .mic, locationDirection: nil,
+        locationLevelDBFS: nil)
+    let event = Event.utterance(utterance)
+    let line = try event.encodedLine()
+    #expect(line.contains("\"layer\":\"L2\""))
+    #expect(try Event.decode(line: line) == event)
+    utterance.layer = .L1
+    utterance.l1Text = nil
+    #expect(try Event.decode(line: try Event.utterance(utterance).encodedLine()) == .utterance(utterance))
+}
+
+@Test func utteranceEventWithoutLayerDecodesAsL1() throws {
+    let line = try Event.utterance(
+        Utterance(
+            id: UUID(), start: 0, end: 1, speakerID: nil, speaker: "s", text: "t", confidence: nil, source: .mic,
+            platform: .mac, ownerLabel: "o", input: "i", sources: [], devices: [], direction: nil,
+            locationInput: "i", locationPlatform: .mac, locationSource: .mic, locationDirection: nil,
+            locationLevelDBFS: nil)
+    ).encodedLine()
+    let legacy = line.replacingOccurrences(of: "\"layer\":\"L1\",", with: "")
+    #expect(!legacy.contains("layer"))
+    guard case .utterance(let decoded) = try Event.decode(line: legacy) else {
+        Issue.record("utteranceではない")
+        return
+    }
+    #expect(decoded.layer == .L1)
+    #expect(decoded.l1Text == nil)
+}

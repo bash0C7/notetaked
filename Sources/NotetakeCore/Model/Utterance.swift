@@ -16,6 +16,10 @@ public struct Utterance: Codable, Sendable, Equatable, Identifiable {
     public var sources: [UUID]     // 統合したseg id（受信順）
     public var devices: [String]   // 統合したdevice id
     public var direction: Direction?  // 統合したsegのうちconfidence最大のdirection
+    /// `text`がどの段の文か。無ければL1（旧形式）
+    @LayerDefaultingToL1 public var layer: Layer = .L1
+    /// L2・L3で文が変わった時だけ、変わる前（L1）の文。ライブ表示が「直した発話」に印を付ける根拠
+    public var l1Text: String? = nil
 
     // 場所ラベル(LocationLabel)専用: 本文の勝者(input/platform/source/direction)とは別に、
     // 統合したsegのうちlevel_dbfsが最大のもの(話者に最も近いマイク)を追跡する（issue #6）
@@ -40,6 +44,8 @@ public struct Utterance: Codable, Sendable, Equatable, Identifiable {
         case sources
         case devices
         case direction
+        case layer
+        case l1Text = "l1_text"
         case locationInput = "location_input"
         case locationPlatform = "location_platform"
         case locationSource = "location_source"

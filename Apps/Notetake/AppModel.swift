@@ -854,12 +854,7 @@ final class AppModel {
             }
         case .utterance(let utterance):
             volatile[utterance.source] = nil
-            if let index = utterances.firstIndex(where: { $0.id == utterance.id }) {
-                utterances[index] = utterance
-            } else {
-                utterances.append(utterance)
-            }
-            utterances.sort { $0.start < $1.start }
+            LiveUtterances.upsert(utterance, into: &utterances)
         case .volatile(let source, let text):
             volatile[source] = text
         case .error(let message, _):

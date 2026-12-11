@@ -1,3 +1,6 @@
+import Foundation
+
+
 /// 収録の出どころ。peerは、Macへ届いたWatch・iPhoneの発話をまとめていた従来の収録。
 /// 今は書かないが、既存の`timed.jsonl`を読めるよう残す
 public enum SessionOrigin: String, Codable, Sendable {
@@ -108,6 +111,26 @@ public struct SpeakerMergeRecord: Codable, Sendable, Equatable {
     }
 }
 
+/// 発話の文の改訂。`segment`の発話の文を`layer`（L2またはL3）の`text`へ差し替える。
+/// 同じ発話への改訂が複数ある時は、後に書かれたものが勝つ（L3はL2より後に書く）
+public struct RevisionRecord: Codable, Sendable, Equatable {
+    public var segment: UUID
+    public var layer: Layer
+    public var text: String
+    /// L2が土台にした候補。`speech` / `dictation` / `mixed`。L2以外・不採用ではnil
+    public var basis: String?
+    /// L2を不採用にしてL1の文を残した理由。`unavailable` / `failed: <説明>` / `rejected` / `dropped` / `skipped`
+    public var kept: String?
+
+    public init(segment: UUID, layer: Layer, text: String, basis: String? = nil, kept: String? = nil) {
+        self.segment = segment
+        self.layer = layer
+        self.text = text
+        self.basis = basis
+        self.kept = kept
+    }
+}
+
 public enum Record: Codable, Sendable, Equatable {
     case session(SessionRecord)          // t: "session"
     case device(DeviceRecord)            // t: "device"
@@ -116,6 +139,7 @@ public enum Record: Codable, Sendable, Equatable {
     case sessionEnd(SessionEndRecord)    // t: "session_end"
     case finalized(FinalizedRecord)      // t: "finalized"
     case speakerMerge(SpeakerMergeRecord)  // t: "speaker_merge"
+    case revision(RevisionRecord)        // t: "revision"
 
     enum CodingKeys: String, CodingKey {
         case t
@@ -139,6 +163,8 @@ public enum Record: Codable, Sendable, Equatable {
             self = .finalized(try FinalizedRecord(from: decoder))
         case "speaker_merge":
             self = .speakerMerge(try SpeakerMergeRecord(from: decoder))
+        case "revision":
+            self = .revision(try RevisionRecord(from: decoder))
         default:
             throw NDJSONError.unknownType(type)
         }
@@ -167,6 +193,9 @@ public enum Record: Codable, Sendable, Equatable {
             try payload.encode(to: encoder)
         case .speakerMerge(let payload):
             try container.encode("speaker_merge", forKey: .t)
+            try payload.encode(to: encoder)
+        case .revision(let payload):
+            try container.encode("revision", forKey: .t)
             try payload.encode(to: encoder)
         }
     }
