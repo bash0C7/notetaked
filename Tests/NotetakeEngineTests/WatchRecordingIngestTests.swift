@@ -137,7 +137,7 @@ final class WatchRecordingIngestTests: XCTestCase {
                 if failOpen?() == true { throw OpenFailure() }
                 let speech = ScriptedRecognizer()
                 let dictation = ScriptedRecognizer()
-                let transcriber = DualLiveTranscriber(
+                let transcriber = DualLiveRecognizer(
                     speech: speech, dictation: dictation, inputFormat: ScriptedRecognizer.format, tickMS: 10,
                     nowMS: { 0 })
                 let pipeline = try makeSingleLaneSession(
@@ -689,7 +689,7 @@ final class WatchRecordingIngestTests: XCTestCase {
         let micPipeline = try makeSingleLaneSession(
             prefix: micPrefix, outputDirectory: documents, captureDirectory: captureDirectory(micPrefix),
             deviceName: "iPhone", input: InputDevice(name: "iPhoneのマイク", uid: "iphone-mic", spatial: false),
-            transcriber: DualLiveTranscriber(
+            transcriber: DualLiveRecognizer(
                 speech: micSpeech, dictation: micDictation, inputFormat: ScriptedRecognizer.format, tickMS: 10,
                 nowMS: { 0 }),
             fusion: shared)

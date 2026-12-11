@@ -32,6 +32,8 @@ final class WatchRelayCoordinator {
     private let finalizer: MobileFinalizer
     private let livePipeline: MobileLivePipeline
     private let wake: WatchWakeTaskController
+    /// 受け取り箱の列は`start`で作る。`wake`は列の残りの数を、列ができる前から問える箱を通して読む
+    private let intakeBox = IntakeBox()
     private let inboxStore = WatchInboxStore.standard()
     private var relay: WatchRelay?
     /// Watchの収録をiPhoneの収録として保存する（小片の変換・並べ替え・ライブの層・収録の終わりの判断）
@@ -45,10 +47,11 @@ final class WatchRelayCoordinator {
     private var tracker = WatchStatusTracker()
     private var deviceNames: [String: String] = [:]
 
-    init(finalizer: MobileFinalizer, livePipeline: MobileLivePipeline, wake: WatchWakeTaskController) {
+    init(finalizer: MobileFinalizer, livePipeline: MobileLivePipeline) {
         self.finalizer = finalizer
         self.livePipeline = livePipeline
-        self.wake = wake
+        let intakeBox = intakeBox
+        wake = WatchWakeTaskController(intakeBacklog: { intakeBox.backlog })
         if let data = try? Data(contentsOf: DiagnosticsStore.watchStatusURL()),
             let json = String(data: data, encoding: .utf8),
             let saved = try? WatchStatusSnapshot.decode(json: json)
@@ -81,7 +84,7 @@ final class WatchRelayCoordinator {
         let outputDirectory = MobileRecordingStore.documentsDirectory()
         let captureRoot = MobileRecordingStore.captureRoot()
         // 受け取り箱の列は`relay`をfeederに作る。`intake`はWatchのライブ処理を始める時に、まとめて届いたか（遅れ）を見る
-        let intakeBox = IntakeBox()
+        let intakeBox = intakeBox
         let ingest = WatchRecordingIngest(
             configuration: .init(
                 stateURL: Self.applicationSupportDirectory().appendingPathComponent("watch-recordings.json"),
@@ -100,7 +103,7 @@ final class WatchRelayCoordinator {
                     let preparation = try await livePipeline.prepare(locale: MobileLivePipeline.locale)
                     // 小片はまとめて届く（実時間より速い）ので、溜まっている時は1系統へ降格して負荷を抑える。
                     // 確定（L3）は2系統のまま
-                    let mode: DualLiveTranscriber.Mode =
+                    let mode: DualLiveRecognizer.Mode =
                         intakeBox.backlog >= Self.singleBacklog ? .single : preparation.mode
                     for notice in preparation.notices { Diag.log("watch live: \(notice)") }
                     let pipeline = try await livePipeline.open(
@@ -136,7 +139,6 @@ final class WatchRelayCoordinator {
         let intake = WatchIntakeQueue(feeder: relay)
         intakeBox.intake = intake
         self.intake = intake
-        wake.intakeBacklog = { intake.backlog }
         startTick()
         guard WCSession.isSupported() else { return }
         let sessionDelegate = WatchSessionDelegate(

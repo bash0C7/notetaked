@@ -1,13 +1,5 @@
 import Foundation
 
-public enum Platform: String, Codable, Sendable {
-    case mac, ios, watchos
-}
-
-public enum Source: String, Codable, Sendable, CaseIterable {
-    case mic, system, watch
-}
-
 /// 確定処理が付ける印。`pass`が無いsegは収録中の暫定版
 public enum SegmentPass: String, Codable, Sendable {
     case final

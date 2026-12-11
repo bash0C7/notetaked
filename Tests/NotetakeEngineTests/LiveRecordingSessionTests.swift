@@ -71,7 +71,7 @@ final class LiveRecordingSessionTests: XCTestCase {
     private func makeLane(source: Source, captureDirectory: URL) throws -> LaneRig {
         let speech = ScriptedRecognizer()
         let dictation = ScriptedRecognizer()
-        let transcriber = DualLiveTranscriber(
+        let transcriber = DualLiveRecognizer(
             speech: speech, dictation: dictation, inputFormat: ScriptedRecognizer.format, tickMS: 10, nowMS: { 0 })
         let lane = try SourceLane(
             configuration: .init(

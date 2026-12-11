@@ -13,7 +13,7 @@ private func phrase(_ text: String, _ start: Int64, _ end: Int64) -> Transcribed
     TranscribedPhrase(runs: [TranscriptRun(text: text, startMS: start, endMS: end)], confidence: nil)
 }
 
-private func item(_ text: String, _ start: Int64, _ end: Int64, dictation: String? = nil) -> DualBatchTranscriber.Item {
+private func item(_ text: String, _ start: Int64, _ end: Int64, dictation: String? = nil) -> DualBatchRecognizer.Item {
     (
         phrase(text, start, end),
         [FusionCandidate(engine: .speech, text: text, startMS: start, endMS: end)]
@@ -41,7 +41,7 @@ final class FinalizeRunnerTests: XCTestCase {
     }
 
     private func engines(
-        items: @escaping @Sendable (MappedPCMSampleSource) -> [DualBatchTranscriber.Item],
+        items: @escaping @Sendable (MappedPCMSampleSource) -> [DualBatchRecognizer.Item],
         turns: [SpeakerTurn] = []
     ) -> FinalizeEngines {
         FinalizeEngines(

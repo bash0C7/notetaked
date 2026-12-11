@@ -10,7 +10,7 @@ import NotetakeEngine
 final class MobileLivePipeline: Sendable {
     /// 2系統の認識の資材を用意できなかった時などに、収録を始める前に利用者へ伝える文
     struct Preparation: Sendable {
-        var mode: DualLiveTranscriber.Mode
+        var mode: DualLiveRecognizer.Mode
         var notices: [String]
     }
 
@@ -21,11 +21,11 @@ final class MobileLivePipeline: Sendable {
     /// 認識の資材を用意し、系統の数を決める。Sの資材が用意できなければ投げる。
     /// Dの資材が用意できなければ`.single`で始める。合成のmodelが使えなければ、合成なし（L1のまま）で動く
     func prepare(locale: Locale) async throws -> Preparation {
-        try await Transcriber.ensureAssets(locale: locale)
-        var mode = DualLiveTranscriber.Mode.dual
+        try await SystemLiveRecognizer.ensureAssets(locale: locale)
+        var mode = DualLiveRecognizer.Mode.dual
         var notices: [String] = []
         do {
-            try await Transcriber.ensureDictationAssets(locale: locale)
+            try await SystemLiveRecognizer.ensureDictationAssets(locale: locale)
         } catch {
             mode = .single
             notices.append("Dの資材を用意できないため、Sだけでライブの文字起こしをする: \(error)")
@@ -42,13 +42,13 @@ final class MobileLivePipeline: Sendable {
     /// （設定の`glossary.json` + ownerの名前 + 過去の収録の`speakers.json`の話者名）。読めない用語集は空として続ける
     func open(
         prefix: String, source: Source, platform: Platform = .ios, owner: String, deviceID: String, deviceName: String, input: InputDevice,
-        locale: Locale, mode: DualLiveTranscriber.Mode,
+        locale: Locale, mode: DualLiveRecognizer.Mode,
         direction: (@Sendable (Int64, Int64) async -> Direction?)?
     ) async throws -> LiveRecordingSession {
         let glossary = GlossaryBuilder.load(
             glossaryURL: GlossaryStore.defaultURL, owner: owner, outputDirectory: MobileRecordingStore.documentsDirectory()
         ) { Diag.log("glossary: \($0)") }
-        let transcriber = try await DualLiveTranscriber(locale: locale, glossary: glossary, mode: mode)
+        let transcriber = try await DualLiveRecognizer(locale: locale, glossary: glossary, mode: mode)
         let captureDirectory = MobileRecordingStore.captureDirectory(prefix: prefix)
         let lane = try SourceLane(
             configuration: .init(

@@ -1,57 +1,6 @@
 import Foundation
 import NotetakeCore
 
-/// 受け取り箱から渡す、Watchの小片1件
-public struct WatchChunkInput: Sendable {
-    /// 結果（`WatchChunkOutcome`）を、受け取り箱の1件へ結びつける印
-    public var token: String
-    public var chunk: WatchChunkMetadata
-    public var audioURL: URL
-    public var receivedAtMS: Int64
-
-    public init(token: String, chunk: WatchChunkMetadata, audioURL: URL, receivedAtMS: Int64) {
-        self.token = token
-        self.chunk = chunk
-        self.audioURL = audioURL
-        self.receivedAtMS = receivedAtMS
-    }
-}
-
-/// 小片1件の扱いの結果。受け取り箱は、`processed`と`discarded`で消し、`failed`で試行を数え、`retryLater`は残す
-public enum WatchChunkOutcome: Sendable, Hashable {
-    /// 生音声へ足し、ライブの層へ流した
-    case processed
-    /// 流さずに捨てる（重複・収録を閉じた後に届いた小片・空の小片）
-    case discarded(String)
-    /// 環境の事情（認識の資材が無いなど）で始められなかった。試行に数えず、後で試し直す
-    case retryLater(String)
-    /// この小片の処理に失敗した。試行に数える
-    case failed(String)
-}
-
-public enum WatchRecordingCloseReason: String, Codable, Sendable {
-    /// 終わりの印の番号まで全部そろった
-    case complete
-    /// 印が来ないまま、最後の小片から`WatchRecordingAssembly.timeoutMS`がたった
-    case timedOut
-}
-
-/// Watchの1回の収録（Watch側のsession id）が、iPhoneの1つの収録のどれにあたるか。再起動をまたいで残す
-public struct WatchIngestedRecording: Codable, Sendable, Equatable {
-    public var session: String
-    public var prefix: String
-    public var device: String
-    public var deviceName: String
-    public var owner: String
-    public var assembly: WatchRecordingAssembly
-    /// 小片を1つ足し終えた時の生音声の位置。書き手が小片の途中で落ちても、ここまで戻してから続ける
-    public var rawCommit: RawAudioCheckpoint?
-    public var closedAtMS: Int64?
-    public var closeReason: WatchRecordingCloseReason?
-
-    public var isClosed: Bool { closedAtMS != nil }
-}
-
 /// Watchの小片を、iPhoneの1つの収録として保存する。
 /// 小片を16kHz monoへ変換して生音声（`watch.pcm` / `watch.meta.jsonl`）へ足し、同じ音声をライブの層（L1・L2）へ流す。
 /// 収録が終わったら（終わりの印の番号までそろう、または最後の小片から30分）ライブの収録を閉じ、`closed`で知らせる

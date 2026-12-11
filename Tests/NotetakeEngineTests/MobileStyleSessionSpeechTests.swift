@@ -14,8 +14,8 @@ final class MobileStyleSessionSpeechTests: XCTestCase {
     private let locale = Locale(identifier: "ja-JP")
 
     private func skipUnlessSpeechUsable() async throws {
-        let speech = Transcriber.makeTranscriber(locale: locale)
-        let dictation = Transcriber.makeDictationTranscriber(locale: locale)
+        let speech = SystemLiveRecognizer.makeTranscriber(locale: locale)
+        let dictation = SystemLiveRecognizer.makeDictationTranscriber(locale: locale)
         let target = locale.identifier(.bcp47)
         let speechInstalled = await SpeechTranscriber.installedLocales.contains { $0.identifier(.bcp47) == target }
         let dictationInstalled = await DictationTranscriber.installedLocales.contains { $0.identifier(.bcp47) == target }
@@ -48,7 +48,7 @@ final class MobileStyleSessionSpeechTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("mobile-speech-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let samples = try fixtureSamples("plain")
-        let transcriber = try await DualLiveTranscriber(locale: locale, glossary: Glossary(), mode: .dual)
+        let transcriber = try await DualLiveRecognizer(locale: locale, glossary: Glossary(), mode: .dual)
         let prefix = "2026-12-11_153045-iphone"
         let pipeline = try makeSingleLaneSession(
             prefix: prefix, outputDirectory: root.appendingPathComponent("Documents"),

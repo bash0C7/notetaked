@@ -89,7 +89,7 @@ final class SourceLaneTailTests: XCTestCase {
     ) throws -> Rig {
         let speech = ScriptedRecognizer()
         let dictation = ScriptedRecognizer()
-        let transcriber = DualLiveTranscriber(
+        let transcriber = DualLiveRecognizer(
             speech: speech, dictation: dictation, inputFormat: ScriptedRecognizer.format, tickMS: 10, nowMS: { 0 })
         let pcmURL = CaptureSessionPaths.pcmURL(sessionDirectory: directory, source: source)
         let metaURL = CaptureSessionPaths.metaURL(sessionDirectory: directory, source: source)
@@ -234,7 +234,7 @@ final class SourceLaneTailTests: XCTestCase {
 
     func testALaneRejectsAnInputThatIsNotSixteenKilohertz() throws {
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
-        let transcriber = DualLiveTranscriber(
+        let transcriber = DualLiveRecognizer(
             speech: ScriptedRecognizer(format: format), dictation: nil, inputFormat: format, tickMS: 10, nowMS: { 0 })
         XCTAssertThrowsError(
             try SourceLane(

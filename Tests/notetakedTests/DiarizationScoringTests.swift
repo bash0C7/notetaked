@@ -5,13 +5,10 @@ import XCTest
 @testable import notetaked
 
 final class DiarizationScoringTests: XCTestCase {
-    private let rttm = """
-        SPEAKER conv 1 0.400 2.000 <NA> <NA> A <NA> <NA>
-        SPEAKER conv 1 3.000 1.500 <NA> <NA> B <NA> <NA>
-        """
-
     func testRelabeledIdenticalTurnsScoreZeroDER() {
-        let reference = RTTM.parse(rttm)
+        let reference = [
+            SpeakerTurn(speaker: "A", startMS: 400, endMS: 2400), SpeakerTurn(speaker: "B", startMS: 3000, endMS: 4500),
+        ]
         let hypothesis = reference.map { SpeakerTurn(speaker: "S" + $0.speaker, startMS: $0.startMS, endMS: $0.endMS) }
 
         let score = DiarizationScoring.score(reference: reference, hypothesis: hypothesis)

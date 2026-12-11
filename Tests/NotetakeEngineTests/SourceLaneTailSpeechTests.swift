@@ -47,8 +47,8 @@ final class SourceLaneTailSpeechTests: XCTestCase {
     }
 
     private func skipUnlessSpeechUsable() async throws {
-        let speech = Transcriber.makeTranscriber(locale: locale)
-        let dictation = Transcriber.makeDictationTranscriber(locale: locale)
+        let speech = SystemLiveRecognizer.makeTranscriber(locale: locale)
+        let dictation = SystemLiveRecognizer.makeDictationTranscriber(locale: locale)
         let target = locale.identifier(.bcp47)
         let speechInstalled = await SpeechTranscriber.installedLocales.contains { $0.identifier(.bcp47) == target }
         let dictationInstalled = await DictationTranscriber.installedLocales.contains { $0.identifier(.bcp47) == target }
@@ -78,7 +78,7 @@ final class SourceLaneTailSpeechTests: XCTestCase {
 
     private func makeLane(source: Source, inputDevice: InputDevice) async throws -> (lane: SourceLane, pcmURL: URL) {
         let pcmURL = CaptureSessionPaths.pcmURL(sessionDirectory: directory, source: source)
-        let transcriber = try await DualLiveTranscriber(locale: locale, glossary: Glossary(), mode: .dual)
+        let transcriber = try await DualLiveRecognizer(locale: locale, glossary: Glossary(), mode: .dual)
         let lane = try SourceLane(
             configuration: .init(
                 source: source, captureDirectory: directory, inputDevice: inputDevice,

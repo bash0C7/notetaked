@@ -22,7 +22,7 @@ targets:
     sources:
       - Notetake
       - Shared/LevelGraph.swift
-      - Shared/IndicatorSeverityColor.swift
+      - Shared/IndicatorSeverity+Color.swift
       - ../Sources/notetaked/Audio/InputDeviceProbe.swift
       - ../Sources/notetaked/Audio/AUHALInputCapture.swift
       - ../Sources/notetaked/Capture/CaptureSink.swift
@@ -62,7 +62,7 @@ targets:
   NotetakeMobile:
     type: application
     platform: iOS
-    sources: [NotetakeMobile, Shared/LevelGraph.swift, Shared/IndicatorSeverityColor.swift]
+    sources: [NotetakeMobile, Shared/LevelGraph.swift, Shared/IndicatorSeverity+Color.swift]
     dependencies:
       - package: NotetakeCore
         product: NotetakeCore
@@ -107,7 +107,7 @@ targets:
   NotetakeWatch:
     type: application
     platform: watchOS
-    sources: [NotetakeWatch, Shared/IndicatorSeverityColor.swift]
+    sources: [NotetakeWatch, Shared/IndicatorSeverity+Color.swift]
     dependencies:
       - package: NotetakeCore
         product: NotetakeCore

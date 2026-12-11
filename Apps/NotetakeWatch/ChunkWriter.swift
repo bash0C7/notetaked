@@ -94,7 +94,7 @@ actor ChunkWriter {
             AVEncoderBitRateKey: 32000,
         ]
         try FileManager.default.createDirectory(at: chunksDirectory, withIntermediateDirectories: true)
-        let openedAtMS = Self.nowMS()
+        let openedAtMS = Date().epochMS
         let (file, url) = try Self.openFile(
             directory: chunksDirectory, session: session, index: 0, settings: fileSettings,
             commonFormat: commonFormat, interleaved: interleaved)
@@ -203,7 +203,7 @@ actor ChunkWriter {
             commonFormat: commonFormat, interleaved: interleaved)
         currentFile = file
         currentURL = url
-        currentOpenedAtMS = Self.nowMS()
+        currentOpenedAtMS = Date().epochMS
         Self.writeSidecar(
             for: url, complete: false, metadata: baseMetadata(startAtMS: currentOpenedAtMS),
             openedAtMS: currentOpenedAtMS, durationMS: nil)
@@ -258,10 +258,6 @@ actor ChunkWriter {
             durationMS: durationMS, metadataJSON: json)
         guard let data = try? JSONEncoder().encode(sidecar) else { return }
         try? data.write(to: ChunkFiles.sidecarURL(for: url), options: .atomic)
-    }
-
-    private static func nowMS() -> Int64 {
-        Int64((Date().timeIntervalSince1970 * 1000).rounded())
     }
 }
 

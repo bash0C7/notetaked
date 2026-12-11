@@ -8,7 +8,7 @@ public enum SourceLaneError: Error, Equatable {
     case notIdle
 }
 
-/// 1つのsourceのライブ処理。16kHz monoの音声を`DualLiveTranscriber`へ流し、
+/// 1つのsourceのライブ処理。16kHz monoの音声を`DualLiveRecognizer`へ流し、
 /// 出てきた確定・暫定・合成の入力を、時刻を壁時計に直して`Event`で渡す。
 /// 収録の記録（`timed.jsonl`）・seq・合成の提出は持たない。それは1収録を束ねる`LiveRecordingSession`の役目で、
 /// 1収録に複数のlaneを置ける（lane同士は互いを知らない）。
@@ -94,7 +94,7 @@ public actor SourceLane {
     public nonisolated let owner: String?
 
     private let configuration: Configuration
-    private let transcriber: DualLiveTranscriber
+    private let transcriber: DualLiveRecognizer
     private let converter: AudioConverter
 
     private var phase = Phase.idle
@@ -132,7 +132,7 @@ public actor SourceLane {
         rollbackFault = fault
     }
 
-    public init(configuration: Configuration, transcriber: DualLiveTranscriber) throws {
+    public init(configuration: Configuration, transcriber: DualLiveRecognizer) throws {
         let inputFormat = transcriber.inputFormat
         guard inputFormat.sampleRate == Double(CapturePCM.sampleRate) else {
             throw SourceLaneError.unsupportedSampleRate(inputFormat.sampleRate)

@@ -26,7 +26,7 @@ actor ServeSession {
     /// ライブの文字起こしと合成の設定。serveの起動で決まる
     struct LiveConfig: Sendable {
         /// 認識の系統。Dの資材を用意できなければ`.single`
-        var mode: DualLiveTranscriber.Mode = .dual
+        var mode: DualLiveRecognizer.Mode = .dual
         /// 端末で1つの合成の入口。serveの寿命で1つなので、区切りの後も直前の発話の文脈が続く。
         /// modelが無ければ（Apple Intelligenceが無効）全ての発話を`.kept(.unavailable)`にする
         var fusion = FusionService(model: { nil })
@@ -276,7 +276,7 @@ actor ServeSession {
     private func makeLanes(sessionDirectory: URL, startAtEnd: Bool, glossary: Glossary) async throws -> [SourceLane] {
         var lanes: [SourceLane] = []
         for (source, ownerFor) in sourceOption.sources {
-            let transcriber = try await DualLiveTranscriber(locale: locale, glossary: glossary, mode: liveConfig.mode)
+            let transcriber = try await DualLiveRecognizer(locale: locale, glossary: glossary, mode: liveConfig.mode)
             lanes.append(
                 try SourceLane(
                     configuration: .init(

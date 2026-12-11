@@ -10,7 +10,11 @@ final class WatchWakeTaskController {
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var monitorTask: Task<Void, Never>?
     /// 受け取り箱の列に残っている小片の数。起きている間に処理し切れたかの判定に使う
-    var intakeBacklog: @MainActor () -> Int = { 0 }
+    private let intakeBacklog: @MainActor () -> Int
+
+    init(intakeBacklog: @escaping @MainActor () -> Int) {
+        self.intakeBacklog = intakeBacklog
+    }
 
     /// 合図・小片の受信・小片の処理があった。taskを終える判定の「最後の動き」を延ばす
     func activity() {

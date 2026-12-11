@@ -3,7 +3,7 @@ import Foundation
 import UIKit
 
 /// `BGContinuedProcessingTask`（iOS 26）。前面で始めた確定が、前面を離れても続くようにし、進み具合をtaskの進み具合へ出す。
-/// 継続を得られなくても（拒否・ simulator・設定で無効）確定は前面で続く。
+/// 継続を得られなくても（拒否・simulator・設定で無効）確定は前面で続く。
 ///
 /// 識別子: SDKのヘッダは「識別子の接頭辞にbundle IDを含め、末尾を`.*`にする」と書くため、
 /// bundle ID（`io.github.bash0c7.notetake.ios`）に続けた`...ios.finalize.*`を許可・登録して提出する。

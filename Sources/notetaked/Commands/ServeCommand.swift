@@ -79,12 +79,12 @@ struct Serve: AsyncParsableCommand {
         try? Heartbeat.write(to: CaptureStatePaths.processHeartbeatURL)
 
         let selectedLocale = Locale(identifier: locale)
-        try await Transcriber.ensureAssets(locale: selectedLocale)
+        try await SystemLiveRecognizer.ensureAssets(locale: selectedLocale)
         // Dの資材（OSが管理するSpeechの資材）。無くてもSだけで動かす
-        var liveMode = DualLiveTranscriber.Mode.dual
+        var liveMode = DualLiveRecognizer.Mode.dual
         var startupLogs: [String] = []
         do {
-            try await Transcriber.ensureDictationAssets(locale: selectedLocale)
+            try await SystemLiveRecognizer.ensureDictationAssets(locale: selectedLocale)
         } catch {
             liveMode = .single
             startupLogs.append("Dの資材を用意できないため、Sだけでライブの文字起こしをする: \(error)")

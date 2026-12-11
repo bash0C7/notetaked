@@ -4,8 +4,8 @@ import XCTest
 
 @testable import NotetakeEngine
 
-/// iPhoneの単独収録と同じ組み立て（`LiveRecordingSession`（lane 1本） + `FusionService` + `DualLiveTranscriber`）を、
-/// 偽の認識で回す。Speechが使えないiOSシミュレーターでも走る。本物のSpeechの経路は`DualLiveTranscriberSpeechTests`が持つ
+/// iPhoneの単独収録と同じ組み立て（`LiveRecordingSession`（lane 1本） + `FusionService` + `DualLiveRecognizer`）を、
+/// 偽の認識で回す。Speechが使えないiOSシミュレーターでも走る。本物のSpeechの経路は`DualLiveRecognizerSpeechTests`が持つ
 final class MobileStyleSessionTests: XCTestCase {
     private actor EventCollector {
         private(set) var events: [LiveRecordingEvent] = []
@@ -74,7 +74,7 @@ final class MobileStyleSessionTests: XCTestCase {
         let speech = ScriptedRecognizer()
         let dictation = ScriptedRecognizer()
         let clock = TestClock()
-        let transcriber = DualLiveTranscriber(
+        let transcriber = DualLiveRecognizer(
             speech: speech, dictation: dictation, inputFormat: ScriptedRecognizer.format, tickMS: 10,
             nowMS: { clock.now })
         let documents = root.appendingPathComponent("Documents", isDirectory: true)
@@ -321,7 +321,7 @@ final class MobileStyleSessionTests: XCTestCase {
 
     func testASampleRateOtherThan16kIsRejectedBecauseTimesAreDerivedFromSampleNumbers() throws {
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
-        let transcriber = DualLiveTranscriber(
+        let transcriber = DualLiveRecognizer(
             speech: ScriptedRecognizer(format: format), dictation: nil, inputFormat: format)
 
         XCTAssertThrowsError(

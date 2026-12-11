@@ -41,7 +41,7 @@ final class MobileModel {
     /// `lastPrefix`は次の収録の準備中に先に替わるので、開いているかの判断には使わない
     private var openMicRecordings = OpenRecordingBook()
     /// 収録中の認識の系統。収録の始めに、Dの資材を用意できたかで決める
-    private var liveMode = DualLiveTranscriber.Mode.dual
+    private var liveMode = DualLiveRecognizer.Mode.dual
     private var recordingStartedAtMS: Int64?
     /// 開始と停止を1本の列にする。準備中の停止は開始が終わってから`recorder.stop()`へ届き、
     /// 再開は停止の完了を待つ（`Recorder.start`が`await`の間に再入されるのを避ける）
@@ -49,7 +49,6 @@ final class MobileModel {
 
     /// Watchの小片をiPhoneの収録にする中継
     private let watchRelay: WatchRelayCoordinator
-    private let watchWake = WatchWakeTaskController()
     private let listening = WatchListeningController()
 
     /// 収録が開いているかの問い合わせ。`finalizer`を`init`の中で先に作るため、問い合わせ先（`self`）は後から結ぶ
@@ -60,7 +59,7 @@ final class MobileModel {
         let finalizer = MobileFinalizer(fusion: livePipeline.fusion, isRecordingOpen: { await probe.isOpen($0) })
         self.finalizer = finalizer
         DiagnosticsStore.migrateFromDocuments()
-        watchRelay = WatchRelayCoordinator(finalizer: finalizer, livePipeline: livePipeline, wake: watchWake)
+        watchRelay = WatchRelayCoordinator(finalizer: finalizer, livePipeline: livePipeline)
         let box = WeakBox(self)
         probe.bind { prefix in await Self.isRecordingOpen(prefix: prefix, in: box) }
         watchRelay.start(delegate: self)

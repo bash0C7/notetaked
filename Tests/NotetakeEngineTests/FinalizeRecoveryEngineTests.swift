@@ -3,7 +3,7 @@ import XCTest
 
 @testable import NotetakeEngine
 
-private func makeItem(_ text: String, _ start: Int64, _ end: Int64, dictation: String) -> DualBatchTranscriber.Item {
+private func makeItem(_ text: String, _ start: Int64, _ end: Int64, dictation: String) -> DualBatchRecognizer.Item {
     (
         TranscribedPhrase(runs: [TranscriptRun(text: text, startMS: start, endMS: end)], confidence: nil),
         [
@@ -59,7 +59,7 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
     private func record(prefix: String = "2026-12-11_153045-iphone") async throws -> String {
         let speech = ScriptedRecognizer()
         let clock = TestClock()
-        let transcriber = DualLiveTranscriber(
+        let transcriber = DualLiveRecognizer(
             speech: speech, dictation: nil, inputFormat: ScriptedRecognizer.format, tickMS: 10, nowMS: { clock.now })
         let pipeline = try makeSingleLaneSession(
             prefix: prefix, outputDirectory: documents,

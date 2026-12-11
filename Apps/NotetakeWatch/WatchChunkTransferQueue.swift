@@ -13,7 +13,7 @@ import WatchConnectivity
 @Observable
 final class WatchChunkTransferQueue: NSObject {
     /// 画面の「未転送」の数の元。変わると`pendingNames`を読む画面が再評価される
-    private(set) var ledger = ChunkTransferLedger()
+    private var ledger = ChunkTransferLedger()
 
     /// 転送が終わっていない小片のfile名。起動時に`outstandingFileTransfers`や再送へ載せたものも含む
     var pendingNames: Set<String> { ledger.pendingNames }

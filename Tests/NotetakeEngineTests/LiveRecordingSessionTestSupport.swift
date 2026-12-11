@@ -9,7 +9,7 @@ func makeSingleLaneSession(
     deviceID: String = "iphone-1", deviceName: String = "テストのiPhone", owner: String = "私",
     glossary: Glossary = Glossary(), priority: FusionQueuePolicy.Priority = .mic, input: InputDevice,
     drainTimeout: Duration = .seconds(5), direction: (@Sendable (Int64, Int64) async -> Direction?)? = nil,
-    transcriber: DualLiveTranscriber, fusion: FusionService, archive: SessionArchive = SessionArchive()
+    transcriber: DualLiveRecognizer, fusion: FusionService, archive: SessionArchive = SessionArchive()
 ) throws -> LiveRecordingSession {
     let lane = try SourceLane(
         configuration: .init(

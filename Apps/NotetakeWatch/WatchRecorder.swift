@@ -2,7 +2,6 @@ import AVFoundation
 import Foundation
 import NotetakeCore
 import SwiftUI
-import WatchConnectivity
 import WatchKit
 
 /// Watchの録音状態と、AVAudioEngine → 20秒ごとのAAC小片 → `WCSession.transferFile`の一連を管理する。
@@ -39,7 +38,7 @@ final class WatchRecorder {
     /// 画面の再評価用の現在時刻（ms）。経過時間のtimerが毎秒更新する。
     /// reducerにtickは無いので、前面のままbufferが途絶えた時に`display`が「音声が届いていません」へ
     /// 変わるのは、この更新で`display`が再評価されるため（bufferのたびには更新しない）
-    private(set) var nowMS: Int64 = WatchRecorder.currentMS()
+    private(set) var nowMS: Int64 = Date().epochMS
     /// 転送が終わっていない小片のfile名。転送の完了は`WatchChunkTransferQueue`が数える
     var pendingNames: Set<String> {
         transferQueue.pendingNames
@@ -47,7 +46,6 @@ final class WatchRecorder {
     /// 前回の録音が終わらないまま閉じられた（録音したい状態が残っている）。開始すると消える
     private(set) var interruptedOnLaunch = false
     var lastError: String?
-
 
     var pendingTransfers: Int {
         pendingNames.count
@@ -111,7 +109,7 @@ final class WatchRecorder {
         transferQueue.onReachable = { [weak self] in self?.reachabilityChanged() }
         // 前回の異常終了などで送り切れなかった小片は、活性化の後の`recoverChunks()`が
         // diskの小片から決めて再送・確認・破棄する（`WatchChunkTransferQueue`のactivationDidCompleteWith）
-        let launchedAtMS = Self.currentMS()
+        let launchedAtMS = Date().epochMS
         obsLog.resendLeftovers(nowMS: launchedAtMS)
         obsLog.record(.init(atMS: launchedAtMS, event: .launched))
         audioNotifications.start(
@@ -122,7 +120,6 @@ final class WatchRecorder {
                 configurationChanged: { [weak self] in self?.configurationChanged() }),
             engine: engine)
     }
-
 
     // MARK: - Recording
 
@@ -151,7 +148,7 @@ final class WatchRecorder {
 
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
-        let sessionStartMS = Self.currentMS()
+        let sessionStartMS = Date().epochMS
         let sessionID: String = String(sessionStartMS)
 
         let writer: ChunkWriter
@@ -210,7 +207,7 @@ final class WatchRecorder {
                 counter.decrement()
                 let depth: Int = max(0, counter.value)
                 let bufferMS: Int64 = Int64((Double(captured.buffer.frameLength) / sampleRate * 1000).rounded())
-                let arrivedAtMS: Int64 = Self.currentMS()
+                let arrivedAtMS: Int64 = Date().epochMS
                 guard let self else { return }
                 // 毎bufferでは`@Observable`の状態を変えない。1秒に1回だけreducerへ渡し、
                 // 深さの記録もその時だけ行う（feedTaskが詰まっている間は記録が飛ぶ）
@@ -253,7 +250,7 @@ final class WatchRecorder {
 
     func stop() {
         guard isRecording else { return }
-        let stoppedAtMS = Self.currentMS()
+        let stoppedAtMS = Date().epochMS
         dispatch(.stopped(atMS: stoppedAtMS))
         saveIntent(WatchRecordingIntent(wantsRecording: false, session: nil, startedAtMS: nil))
         obsLog.record(.init(atMS: stoppedAtMS, event: .stopped, session: currentSessionID))
@@ -293,7 +290,7 @@ final class WatchRecorder {
             }
             self?.drainingSessionID = nil
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
-            self?.obsLog.ship(nowMS: Self.currentMS())
+            self?.obsLog.ship(nowMS: Date().epochMS)
             // 止まった記録をshipした後に、最後の合図を1回送る。最後の小片が空で小片ごとの合図が
             // 0回でも、小片ごとの合図が間隔で捨てられていても、iPhoneを起こして止まりを処理させる
             self?.wakeSender.sendFinal(lastClosed: self?.lastClosedChunk)
@@ -310,7 +307,7 @@ final class WatchRecorder {
         phase = next
         notifier.apply(
             WatchDeadMan.action(for: event, chunkClosedAtMS: nil, previous: previous, next: next),
-            nowMS: Self.currentMS())
+            nowMS: Date().epochMS)
         guard case .recording = previous, case .halted(let reason, let atMS, let detail) = next else { return }
         if reason == .autoStopped {
             // 自動停止は`auto_stopped`の1行だけを書く（同じ時刻の`halted`は書かない）
@@ -337,14 +334,14 @@ final class WatchRecorder {
 
     private func startFailed(_ message: String, session: String?) {
         lastError = message
-        let failedAtMS = Self.currentMS()
+        let failedAtMS = Date().epochMS
         dispatch(.startFailed(atMS: failedAtMS, message: message))
         obsLog.record(.init(atMS: failedAtMS, event: .startFailed, session: session, detail: message))
     }
 
     /// 前面のscenePhaseを記録し、前面へ戻った時はbufferが途絶えていないかをreducerに判定させる
     func scenePhaseChanged(_ scenePhase: ScenePhase) {
-        let changedAtMS = Self.currentMS()
+        let changedAtMS = Date().epochMS
         let name: String
         switch scenePhase {
         case .active: name = "active"
@@ -402,13 +399,13 @@ final class WatchRecorder {
     // MARK: - Audio notifications
 
     private func interruptionBegan(detail: String) {
-        let atMS = Self.currentMS()
+        let atMS = Date().epochMS
         obsLog.record(.init(atMS: atMS, event: .interruptionBegan, session: currentSessionID, detail: detail))
         dispatch(.interruptionBegan(atMS: atMS))
     }
 
     private func interruptionEnded(shouldResume: Bool) {
-        let atMS = Self.currentMS()
+        let atMS = Date().epochMS
         obsLog.record(
             .init(
                 atMS: atMS, event: .interruptionEnded, session: currentSessionID,
@@ -418,7 +415,7 @@ final class WatchRecorder {
     }
 
     private func mediaServicesReset() {
-        let atMS = Self.currentMS()
+        let atMS = Date().epochMS
         obsLog.record(.init(atMS: atMS, event: .mediaServicesReset, session: currentSessionID))
         dispatch(.mediaServicesReset(atMS: atMS))
         // 録音中なら上の`dispatch`の後始末が古いengineを止めている。同じengineは使い回さず、新しく作る
@@ -427,7 +424,7 @@ final class WatchRecorder {
     }
 
     private func configurationChanged() {
-        let atMS = Self.currentMS()
+        let atMS = Date().epochMS
         // 通知はTask経由で遅れて届く。停止直後の始め直しで、前の`setActive`由来の通知が新しいsessionへ
         // 届いても、engineが動いていれば健全な録音なので記録だけして止めない
         if engine.isRunning {
@@ -441,7 +438,6 @@ final class WatchRecorder {
         dispatch(.configurationChanged(atMS: atMS))
     }
 
-
     // MARK: - Timer
 
     private func startElapsedTimer() {
@@ -451,7 +447,7 @@ final class WatchRecorder {
                 guard !Task.isCancelled, self.isRecording else { return }
                 // `nowMS`の更新で`display`が再評価される。bufferが途絶えて`dispatch`が呼ばれない間も
                 // 「録音中」のまま固まらず、noAudioHaltMSを超えたら警告に変わる
-                let now = Self.currentMS()
+                let now = Date().epochMS
                 self.nowMS = now
                 self.cachedBatteryLevel = Self.currentBatteryLevel()
                 self.autoStopIfDue(nowMS: now)
@@ -464,7 +460,7 @@ final class WatchRecorder {
     /// 小片が閉じた時の後始末。転送に載せ、記録に残し、iPhoneを起こす合図を送り、止まった通知の予約を延ばす。
     /// 合図は`transferFile`の後に送る（起きたiPhoneに小片が先に積まれているように）
     private func chunkClosed(_ metadata: WatchChunkMetadata) {
-        let closedAtMS: Int64 = Self.currentMS()
+        let closedAtMS: Int64 = Date().epochMS
         let fileURL = ChunkFiles.audioURL(
             directory: Self.chunksDirectory(), session: metadata.session, index: metadata.index)
         transferQueue.queueTransfer(fileURL: fileURL, metadata: metadata)
@@ -491,7 +487,7 @@ final class WatchRecorder {
         // 失敗しても、重複して記録せず、始め直した別sessionも止めない
         guard currentSessionID == session else { return }
         lastError = message
-        let failedAtMS = Self.currentMS()
+        let failedAtMS = Date().epochMS
         obsLog.record(.init(atMS: failedAtMS, event: .writeFailed, session: session, detail: message))
         // 録音中でなければreducerが無視する（停止の後始末中に届いた失敗で止まった表示にしない）
         dispatch(.writeFailed(atMS: failedAtMS, message: message))
@@ -513,7 +509,6 @@ final class WatchRecorder {
         wakeSender.send(device: last.device, session: last.session, index: last.index, isReachable: true)
     }
 
-
     // MARK: - Helpers
 
     /// 電池残量（0...1）。監視が無効などで負の値が返る時はnil
@@ -522,14 +517,10 @@ final class WatchRecorder {
         return level < 0 ? nil : level
     }
 
-    private static func currentMS() -> Int64 {
-        Int64((Date().timeIntervalSince1970 * 1000).rounded())
-    }
-
     /// bufferのhostTimeを壁時計（epoch ms）へ写す
     private static func wallMS(forHostTime hostTime: UInt64) -> Int64 {
         WatchChunkClock.wallMS(
-            hostTime: hostTime, nowHostTime: mach_absolute_time(), nowWallMS: currentMS(),
+            hostTime: hostTime, nowHostTime: mach_absolute_time(), nowWallMS: Date().epochMS,
             ticksToNanos: { UInt64(AVAudioTime.seconds(forHostTime: $0) * 1_000_000_000) })
     }
 
