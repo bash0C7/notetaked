@@ -145,6 +145,7 @@
     - `rotate`の連打で、収録の記録が混ざらないこと。旧収録の最後の発話が旧prefixで届くこと
     - 停止の即時性（`stop`の直後にcapture-daemonが止まり、`.status(recording:false)`が出る）と、最後の数秒の発話が出ること。`daemon-realtest`で、強制終了からの回復と消灯中のsystem音声の取り込みが変わらないこと
   - 区切りの後、新しい収録のライブ表示の始まりが、旧収録の`finish`（最大約5秒）を待つ。音声は先頭から読むので欠けない。遅れの大きさは実機で見る
+  - 閉じる時の待ちは、停止の始めから合計5秒。laneの出し切り（最後の発話の確定）は切らず、残りの時間で合成を待つ。出し切りが長いと最後の発話がL1のまま閉じやすくなる（L3の二段目が合成し直す）。出し切りにかかる時間は実機で見る（iPhoneも同じ）
   - `ServeSession`の順序（停止の指示と`.status`を先に出す・`finish`は裏・resume・quit）には自動テストが無い（読んで確かめただけ）。順序の部品（`SerialWork`・`ServeLiveBridge`・`ServeResume`）だけテストがある
 - **iPhone**（`docs/ios-watch.md`に詳細）:
   - 実機のmic収録、Speech（S・D。シミュレーターではSpeechが使えない）、Foundation Models、FluidAudio、FOAの方位
@@ -154,6 +155,7 @@
   - app層の型（`MobileFinalizer`・`WatchRelayCoordinator`・`WatchWakeTaskController`・`WatchListeningController`・`MobilePolisher`など）は自動テストが無く、build通過までの確認。切り出した`@Observable`の型を経由する表示（`watchStatus`・`watchStreams`・`listeningMode`）が画面に更新されること
   - 確定の中断からの再開（`MobileFinalizer`。`BGContinuedProcessingTask`の期限切れ・前面に戻った時に、先頭へ戻して続きから行くこと）
   - ライブの音声が`LiveRecordingSession.feed` → `SourceLane`の2段（actorを2回またぐ）で届くので、音声の取りこぼしが無いこと（テストでは差が出ていない）
+  - 整形は、合成と同じ`SystemLanguageModel`（`.permissiveContentTransformations`）を使うようになった（改修前は既定のguardrails）。整形の出力と、断られる頻度を実機で見る
 - **Watch**: 手首を下げた時の挙動、終わりの印の送信、Watch→iPhone（受け取り箱→取り込み→`final.md`）の通し。watchOSシミュレーターのruntimeは入れていない（userの決定）ので、Watchのコードはコンパイルしただけ
   - Watchの転送の部品を分けた（`WatchRecorder`・`WatchChunkTransferQueue`・`ChunkTransferLedger`）。配線と`WCSession`は自動テストが無い（規則だけ`ChunkTransferLedger`のテストで固めた）。確かめること: 小片の転送、失敗した小片の1回だけの再送、終わりの印の送信、`WCSession`が有効になる前に積み残した小片・印が、有効になった後に送られること
 - **話者分離**: 人の声での効果は未確認。合成fixtureで評価した（このMacの日本語の声は全て同じ音だったため、話速・声の高さ・声道の長さの読み替えで話者を作った）。**戻し方**（人の声で、同じ人が複数に分かれる過分割が増えた時）:
