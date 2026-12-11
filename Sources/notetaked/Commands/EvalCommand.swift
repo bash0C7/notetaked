@@ -16,10 +16,10 @@ struct Eval: AsyncParsableCommand {
         discussion: """
             出力は1fixtureにつき `live-L1` と `batch-L3` の2行。
             タブ区切りで `<fixture>\\t<layer>\\t<cer>\\t<firstTextMS>\\t<finalLagMS>`。
-            liveは音声を実時間の速さで流し、終わった後も実時間で無音を流し続けて結果を待つ（上限は音声長+15秒）。
+            liveは音声を実時間の速さで流し、終わった後も実時間で無音を流し続けて結果を待つ（上限は音声長+15秒）。待ち終えた時点までの結果だけを数える。
             firstTextMSは、fixtureの先頭を流し始めてから、最初の暫定結果が届くまでの壁時計のms。
             音声の最初の発話開始からではない。
-            finalLagMSは、音声の終わりから、最後の確定結果が届くまでのms（音声の終わりより前なら0）。
+            finalLagMSは、音声の終わりから、最後の確定結果が届くまでのms。音声の終わりより前に届いていれば負。確定が無ければ `-`。
             batchの2列は `-`。
             """
     )
@@ -176,11 +176,12 @@ enum EvalAudio {
 
     /// 音声の終わりの後に無音を流して結果を待つ長さの上限（ms）
     static let liveTailLimitMS = 15_000
-    /// 音声の終わりの後、最後の確定からこの間（ms）何も届かなければ待つのをやめる
+    /// 音声の終わり以降に届いた最後の結果から、この間（ms）何も届かなければ待つのをやめる
     static let liveQuietMS = 2_000
 
-    /// 音声を実時間の速さで`Transcriber.feed`する。終わった後も`finish()`を呼ばず、実時間で無音を流して
-    /// 結果を待つ。`finish()`の強制的な確定に頼ると、発話中の遅れが測れず、流し終えた時刻が値になってしまうため
+    /// 音声を実時間の速さで`Transcriber.feed`する。終わった後も実時間で無音を流して結果を待ち、
+    /// 待ち終えた時点の記録だけを計測値（CERの文を含む）にする。その後の`finish()`は片付けのためで、
+    /// 強制された確定を数えると、発話中の遅れではなく終了処理の時刻が値になってしまうため
     static func runLive(samples: [Float], locale: Locale) async throws -> LiveResult {
         let transcriber = try await Transcriber(locale: locale, origin: Date())
         let converter = try AudioConverter(from: PCMBuffer.captureFormat(), to: transcriber.inputFormat)
@@ -192,6 +193,7 @@ enum EvalAudio {
             for await piece in pieces { arrivals.record(piece, at: clock.now) }
         }
 
+        let measured: Arrivals.Snapshot
         do {
             let chunkSamples = CapturePCM.sampleRate * liveChunkMS / 1000
             let audioEndMS = samples.count * 1000 / CapturePCM.sampleRate
@@ -213,15 +215,16 @@ enum EvalAudio {
                 // 実時間の速さを保つため、流し始めからの累積で待つ。小片ごとの待ちを足すと遅れが溜まる
                 try await clock.sleep(until: started + .milliseconds(tick * liveChunkMS))
 
-                // 音声の終わり以降に最後の確定が届き、その後しばらく何も届かなければ、待つ必要が無い
-                let now = arrivals.snapshot()
-                if let lastFinal = now.lastFinal, lastFinal == now.lastPiece,
-                    milliseconds(of: lastFinal - started) >= audioEndMS,
-                    milliseconds(of: clock.now - lastFinal) >= liveQuietMS
+                // 音声の終わり以降に結果が届き、その後しばらく何も届かなければ、待つ必要が無い。
+                // 終わり前の結果だけで打ち切ると、結果が束で遅れて届く間に、後ろの確定を取り逃がす
+                if let lastPiece = arrivals.snapshot().lastPiece,
+                    milliseconds(of: lastPiece - started) >= audioEndMS,
+                    milliseconds(of: clock.now - lastPiece) >= liveQuietMS
                 {
                     break
                 }
             }
+            measured = arrivals.snapshot()
             try await transcriber.finish()
             await collector.value
         } catch {
@@ -230,12 +233,11 @@ enum EvalAudio {
             throw error
         }
 
-        let result = arrivals.snapshot()
         let audioEnd = started + .milliseconds(samples.count * 1000 / CapturePCM.sampleRate)
         return LiveResult(
-            text: result.text,
-            firstTextMS: result.firstText.map { milliseconds(of: $0 - started) },
-            finalLagMS: result.lastFinal.map { Swift.max(0, milliseconds(of: $0 - audioEnd)) })
+            text: measured.text,
+            firstTextMS: measured.firstText.map { milliseconds(of: $0 - started) },
+            finalLagMS: measured.lastFinal.map { milliseconds(of: $0 - audioEnd) })
     }
 
     /// 生音声の全sampleを`BatchTranscriber`へ渡し、確定した全phraseをつないだ文を返す
@@ -250,8 +252,7 @@ enum EvalAudio {
     }
 
     private static func milliseconds(of duration: Duration) -> Int {
-        let parts = duration.components
-        return Int(parts.seconds) * 1000 + Int(parts.attoseconds / 1_000_000_000_000_000)
+        Int((duration / .milliseconds(1)).rounded())
     }
 }
 #endif

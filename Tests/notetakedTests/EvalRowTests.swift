@@ -25,4 +25,9 @@ import Testing
         #expect(decoded[1]["firstTextMS"] is NSNull)
         #expect(decoded[1]["finalLagMS"] is NSNull)
     }
+
+    @Test func negativeLagIsKeptAsIs() throws {
+        let early = [EvalRow(fixture: "silence", layer: "live-L1", cer: 1, firstTextMS: 900, finalLagMS: -250)]
+        #expect(try EvalRow.render(early, json: false) == "silence\tlive-L1\t1.0000\t900\t-250")
+    }
 }
