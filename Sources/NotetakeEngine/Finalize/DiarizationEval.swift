@@ -3,9 +3,9 @@ import CoreML
 import Foundation
 import NotetakeCore
 
-/// 評価する話者分離の1設定。`spec`の書式は `<kind>[:<key>=<value>,...]`（例 `offline:threshold=0.8,speakers=ref`）。
-/// `<kind>`はFluidAudioの既定の調整値から始め、`default`は今の既定、`baseline`は改修前の既定から始める。
-/// keyは`threshold` / `fa` / `minSeg` / `minOn` / `minOff` / `onset` / `offset` / `speakers`（`ref`は正解の人数を渡す）
+/// 評価する話者分離の1設定。`spec`の書式は`<kind>[:<key>=<value>,...]`（例は`offline:threshold=0.8,speakers=ref`）。
+/// `kind`はFluidAudioの既定の調整値から始め、`default`は今の既定、`baseline`は改修前の既定から始める。
+/// keyは`threshold` / `givenThreshold` / `fa` / `minSeg` / `minOn` / `minOff` / `onset` / `offset` / `speakers`（`ref`は正解の人数を渡す）
 public struct DiarizationVariant: Sendable, Equatable {
     public var kind: DiarizerKind
     public var tuning: DiarizerTuning
@@ -25,6 +25,7 @@ public struct DiarizationVariant: Sendable, Equatable {
             if value != other { parts.append("\(key)=\(value)") }
         }
         add("threshold", tuning.clusteringThreshold, base.clusteringThreshold)
+        add("givenThreshold", tuning.clusteringThresholdWithSpeakers, base.clusteringThresholdWithSpeakers)
         add("minOn", tuning.minDurationOn, base.minDurationOn)
         add("minOff", tuning.minDurationOff, base.minDurationOff)
         add("fa", tuning.vbxFa, base.vbxFa)
@@ -59,6 +60,7 @@ public struct DiarizationVariant: Sendable, Equatable {
                 case "threshold": tuning.clusteringThreshold = number
                 case "minOn": tuning.minDurationOn = number
                 case "minOff": tuning.minDurationOff = number
+                case "givenThreshold": tuning.clusteringThresholdWithSpeakers = number
                 case "fa": tuning.vbxFa = number
                 case "minSeg": tuning.minSegmentDuration = number
                 case "onset": tuning.onsetThreshold = Float(number)
@@ -83,11 +85,20 @@ public enum DiarizationEval {
 
     /// 比較用の設定の全部（`notetaked eval --diarize-grid`）
     public static let grid: [DiarizationVariant] = [
-        "baseline", "baseline:speakers=ref",
-        "offline:threshold=0.4", "offline:threshold=0.8", "offline:fa=0.15", "offline:fa=0.3", "offline:fa=0.5",
+        "baseline", "baseline:speakers=ref", "offline:threshold=0.4", "offline:threshold=0.8",
         "offline:minSeg=0.5", "offline:minOn=0.3", "offline:minOff=0.3",
-        "default", "default:speakers=ref", "default:threshold=0.4", "default:threshold=0.8", "default:minOn=0.3",
-        "default:minOff=0.3",
+        // 旧い既定の距離（0.6）でFaを振る。過統合は直るが、過分割が残る
+        "offline:fa=0.1,minSeg=0.5", "offline:fa=0.2,minSeg=0.5", "offline:fa=0.3,minSeg=0.5",
+        "offline:fa=0.4,minSeg=0.5", "offline:fa=0.5,minSeg=0.5",
+        // 距離を上げて過分割を抑えた上でFaを振る
+        "offline:threshold=0.875,fa=0.07,minSeg=0.5", "offline:threshold=0.875,fa=0.1,minSeg=0.5",
+        "offline:threshold=0.875,fa=0.2,minSeg=0.5", "default", "offline:threshold=0.875,fa=0.4,minSeg=0.5",
+        "offline:threshold=0.875,fa=0.5,minSeg=0.5",
+        // 既定の周りの距離
+        "offline:threshold=0.8,fa=0.3,minSeg=0.5", "offline:threshold=0.825,fa=0.3,minSeg=0.5",
+        "offline:threshold=0.85,fa=0.3,minSeg=0.5", "offline:threshold=0.9,fa=0.3,minSeg=0.5",
+        "offline:threshold=0.95,fa=0.3,minSeg=0.5", "offline:threshold=1.0,fa=0.3,minSeg=0.5",
+        "default:speakers=ref", "default:speakers=ref,givenThreshold=0.875", "default:minOn=0.3", "default:minOff=0.3",
         "sortformer", "sortformer:minOn=0.3", "sortformer:minOff=0.5", "sortformer:onset=0.3,offset=0.3",
         "sortformer:onset=0.7,offset=0.7",
         "lseend", "lseend:minOn=0.3", "lseend:minOff=0.5", "lseend:onset=0.3,offset=0.3", "lseend:onset=0.7,offset=0.7",

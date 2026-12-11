@@ -23,11 +23,11 @@ struct Eval: AsyncParsableCommand {
             finalLagMSは、音声の終わりから、最後の確定結果が届くまでのms。音声の終わりより前に届いていれば負。確定が無ければ `-`。
             batchの2列は `-`。
 
-            WAVの隣に正解の話者区間 `<name>.rttm` があれば、話者分離の `diarize:<設定>` の行を足す。
-            タブ区切りで `<fixture>\\t<layer>\\t<der>\\t<推定話者数>/<正解話者数>\\t<実時間の何倍か>`。
+            WAVの隣に正解の話者区間`<name>.rttm`があれば、話者分離の`diarize:<設定>`の行を足す。
+            タブ区切りで`<fixture>\\t<layer>\\t<der>\\t<推定話者数>/<正解話者数>\\t<実時間の何倍か>`。
             derは正解の区間の境界の前後0.25秒を外した誤り率（FluidAudioの`DiarizationDER`）。
             実時間の何倍かは、modelの準備を含む壁時計で割った値。設定は既定で改修前の既定と今の既定。
-            `--diarize-variant`（書式は `kind[:key=value,...]`）で足す。`--diarize-grid`で比較用の全設定を回す。
+            `--diarize-variant`（書式は`kind[:key=value,...]`）で足す。`--diarize-grid`で比較用の全設定を回す。
             """
     )
 
