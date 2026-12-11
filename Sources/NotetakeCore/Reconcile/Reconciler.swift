@@ -130,7 +130,8 @@ public struct Reconciler: Sendable {
             locationPlatform: seg.platform,
             locationSource: seg.source,
             locationDirection: seg.direction,
-            locationLevelDBFS: seg.levelDBFS
+            locationLevelDBFS: seg.levelDBFS,
+            prefix: seg.session
         )
         utterance.speaker = label(speakerID: utterance.speakerID, ownerLabel: utterance.ownerLabel)
         return utterance

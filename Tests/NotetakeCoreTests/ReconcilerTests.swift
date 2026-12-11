@@ -331,3 +331,51 @@ private func utterance(_ id: UUID, start: Int64, text: String) -> Utterance {
     LiveUtterances.upsert(utterance(c, start: 1000, text: "先2"), into: &list)
     #expect(list.map(\.text) == ["先1", "先2", "後"])
 }
+
+// ライブ表示の、収録をまたぐ再送の扱い
+
+private func prefixedUtterance(_ prefix: String?, id: UUID = UUID(), text: String = "文") -> Utterance {
+    var utterance = Utterance(
+        id: id, start: 0, end: 1, speakerID: nil, speaker: "私", text: text, confidence: nil, source: .mic,
+        platform: .mac, ownerLabel: "私", input: "mic", sources: [id], devices: ["mac"], direction: nil,
+        locationInput: "mic", locationPlatform: .mac, locationSource: .mic, locationDirection: nil,
+        locationLevelDBFS: nil)
+    utterance.prefix = prefix
+    return utterance
+}
+
+@Test func liveDisplayIgnoresAUtteranceFromAnotherRecording() {
+    #expect(!LiveUtterances.accepts(prefixedUtterance("old"), displayedPrefix: "new"))
+}
+
+@Test func liveDisplayAcceptsAUtteranceFromTheDisplayedRecording() {
+    #expect(LiveUtterances.accepts(prefixedUtterance("new"), displayedPrefix: "new"))
+}
+
+@Test func liveDisplayKeepsTheOldBehaviourWhenEitherPrefixIsMissing() {
+    #expect(LiveUtterances.accepts(prefixedUtterance(nil), displayedPrefix: "new"))
+    #expect(LiveUtterances.accepts(prefixedUtterance("old"), displayedPrefix: nil))
+}
+
+@Test func utteranceMadeFromASegmentCarriesItsRecordingPrefixThroughJSON() throws {
+    var reconciler = Reconciler()
+    let segment = Segment(
+        id: UUID(), session: "2026-12-11_100000", seq: 1, device: "mac", deviceName: "Mac", owner: "私",
+        platform: .mac, source: .mic, input: .test, start: 1_000, end: 2_000, text: "今日は晴れ")
+    let utterance = try #require(reconciler.apply(.segment(segment)).first)
+    #expect(utterance.prefix == "2026-12-11_100000")
+    let decoded = try JSONDecoder().decode(Utterance.self, from: JSONEncoder().encode(utterance))
+    #expect(decoded.prefix == "2026-12-11_100000")
+}
+
+@Test func utteranceWithoutAPrefixKeyStillDecodes() throws {
+    var reconciler = Reconciler()
+    let segment = Segment(
+        id: UUID(), session: "p", seq: 1, device: "mac", deviceName: "Mac", owner: "私",
+        platform: .mac, source: .mic, input: .test, start: 1_000, end: 2_000, text: "今日は晴れ")
+    let utterance = try #require(reconciler.apply(.segment(segment)).first)
+    var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(utterance)) as? [String: Any])
+    object["prefix"] = nil
+    let decoded = try JSONDecoder().decode(Utterance.self, from: JSONSerialization.data(withJSONObject: object))
+    #expect(decoded.prefix == nil)
+}

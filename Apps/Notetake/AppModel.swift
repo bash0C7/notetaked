@@ -55,6 +55,9 @@ final class AppModel {
     var daemonRunning = false
     var isRecording = false
     var prefix: String?
+    /// 今`utterances`が表している収録のprefix。停止の後も、次の収録が始まるまで残す
+    /// （停止の後に届く直前の収録の再送を、表示へ反映するため）
+    private var displayedPrefix: String?
     var utterances: [Utterance] = []
     var volatile: [Source: String] = [:]
     var sources: [Source] = []
@@ -851,6 +854,7 @@ final class AppModel {
             if isNewRecording {
                 utterances = []
                 volatile = [:]
+                displayedPrefix = status.prefix
             }
             if !status.recording {
                 volatile = [:]
@@ -882,6 +886,8 @@ final class AppModel {
                 ensureDaemon()
             }
         case .utterance(let utterance):
+            // 閉じた収録の遅れた再送は、表示にもL0（volatile）にも触れずに捨てる
+            guard LiveUtterances.accepts(utterance, displayedPrefix: displayedPrefix) else { break }
             // 同じidの再送（L2で文が変わった）は、次の発話のL0（暫定）を出している最中に届くので、L0を消さない
             if !utterances.contains(where: { $0.id == utterance.id }) {
                 volatile[utterance.source] = nil

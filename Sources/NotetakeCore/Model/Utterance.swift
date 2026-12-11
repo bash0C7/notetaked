@@ -28,6 +28,8 @@ public struct Utterance: Codable, Sendable, Equatable, Identifiable {
     public var locationSource: Source
     public var locationDirection: Direction?
     public var locationLevelDBFS: Double?
+    /// この発話を作ったsegの収録のprefix。無ければ旧形式。ライブ表示が、閉じた収録の遅れた再送を今の収録へ混ぜない根拠
+    public var prefix: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -46,6 +48,7 @@ public struct Utterance: Codable, Sendable, Equatable, Identifiable {
         case direction
         case layer
         case l1Text = "l1_text"
+        case prefix
         case locationInput = "location_input"
         case locationPlatform = "location_platform"
         case locationSource = "location_source"
