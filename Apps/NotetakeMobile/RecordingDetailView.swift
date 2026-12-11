@@ -14,14 +14,23 @@ struct RecordingDetailView: View {
     @State private var specifiesSpeakers = false
     @State private var speakerCount = 2
     @State private var renameError: String?
+    @State private var hasRawAudio: Bool
+    @State private var finalizedRun: Int?
+
+    init(entry: RecordingEntry, finalizer: MobileFinalizer) {
+        self.entry = entry
+        self.finalizer = finalizer
+        _hasRawAudio = State(initialValue: entry.hasRawAudio)
+        _finalizedRun = State(initialValue: entry.finalizedRun)
+    }
 
     private var prefix: String { entry.prefix }
-    /// 生音声は7日を過ぎると消える。一覧の取得時点でなく今の状態で判断する
+    /// 一覧の取得時点の`entry`に、今の生音声の有無と確定の回を重ねたもの。生音声は7日を過ぎると消えるので、
+    /// `reload()`で取り直す（bodyの評価のたびにDocuments全体を走査しない）
     private var current: RecordingEntry {
         var copy = entry
-        let latest = MobileRecordingStore.entries().first { $0.prefix == prefix }
-        copy.hasRawAudio = latest?.hasRawAudio ?? false
-        copy.finalizedRun = latest?.finalizedRun
+        copy.hasRawAudio = hasRawAudio
+        copy.finalizedRun = finalizedRun
         return copy
     }
 
@@ -33,6 +42,10 @@ struct RecordingDetailView: View {
             }
             if finalizer.canRefinalize(current) {
                 refinalizeSection
+            } else if finalizer.isQueuedRefinalize(prefix) {
+                Section {
+                    Button("確定し直しを取り消す", role: .cancel) { finalizer.cancelRefinalize(prefix: prefix) }
+                }
             }
             polishSection
             Section("final.md") {
@@ -161,7 +174,10 @@ struct RecordingDetailView: View {
     private func reload() async {
         finalText = MobileRecordingStore.text(prefix: prefix, suffix: "final.md") ?? ""
         polishedText = MobileRecordingStore.text(prefix: prefix, suffix: "polished.md")
-        speakers = await finalizer.speakers(prefix: prefix)
+        let file = await finalizer.speakersFile(prefix: prefix)
+        speakers = file?.speakers ?? []
+        finalizedRun = file?.run
+        hasRawAudio = StandaloneFinalizer.hasRawAudio(prefix: prefix, captureRoot: MobileRecordingStore.captureRoot())
         notices = await finalizer.notices(prefix: prefix)
     }
 }

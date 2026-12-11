@@ -200,7 +200,7 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         let prefix = try await record()
         let spy = Spy()
         let target = finalizer(engines: { _, _, notice in
-            await fakeEngines(spy: spy).withoutDiarizerFallback(
+            try await fakeEngines(spy: spy).withoutDiarizerFallback(
                 owner: "私", prepare: { throw URLError(.notConnectedToInternet) }, notice: notice)
         })
 
@@ -225,14 +225,14 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
             transcribe: { _, _ in [makeItem("一つ目", 0, 1_000, dictation: "ひとつめ")] },
             diarize: { _, _, _ in throw URLError(.cannotConnectToHost) })
         let notices = NoticeLog()
-        let fallback = await failing.withoutDiarizerFallback(owner: "私", prepare: {}, notice: { notices.add($0) })
+        let fallback = try await failing.withoutDiarizerFallback(owner: "私", prepare: {}, notice: { notices.add($0) })
         let output = try await fallback.diarize(try MappedPCMSampleSource(url: try silence()), nil) { _ in }
         XCTAssertEqual(output.turns, [])
         XCTAssertEqual(notices.all.count, 1)
 
         let cancelled = FinalizeEngines(
             transcribe: { _, _ in [] }, diarize: { _, _, _ in throw CancellationError() })
-        let kept = await cancelled.withoutDiarizerFallback(owner: "私", prepare: {}, notice: { notices.add($0) })
+        let kept = try await cancelled.withoutDiarizerFallback(owner: "私", prepare: {}, notice: { notices.add($0) })
         do {
             _ = try await kept.diarize(try MappedPCMSampleSource(url: try silence()), nil) { _ in }
             XCTFail("取り消しは縮退せず投げる")
@@ -277,6 +277,190 @@ final class FinalizeRecoveryEngineTests: XCTestCase {
         XCTAssertEqual(recovery.actions, [])
         XCTAssertEqual(recovery.gaveUp, [prefix])
     }
+
+    // MARK: - 落ちた時の数え上げ（jetsam）
+
+    /// 認識が始まったら知らせ、取り消されるまで返らない偽のengine（processごと落ちた状態の代わり）
+    private actor Stall {
+        private var entered = false
+        func enter() { entered = true }
+        func waitEntered() async {
+            for _ in 0..<500 {
+                if entered { return }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+    }
+
+    private func stallingEngines(_ stall: Stall) -> FinalizeEngines {
+        FinalizeEngines(
+            transcribe: { _, _ in
+                await stall.enter()
+                try await Task.sleep(for: .seconds(60))
+                return []
+            },
+            diarize: { _, _, _ in OfflineSpeakerDiarization.Output(turns: [], centroids: [:]) })
+    }
+
+    func testTheAttemptIsCountedBeforeRecognitionStartsSoACrashInTheMiddleIsCounted() async throws {
+        let prefix = try await record()
+        let captureDirectory = captureRoot.appendingPathComponent(prefix)
+        try FinalizeAttempts.write(3, sessionDirectory: captureDirectory)  // 前の3回は落ちた
+        let stall = Stall()
+        let target = finalizer(stallingEngines(stall))
+        let before = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(before.actions, [.finalize(prefix: prefix)], "3回の失敗までは再試行する")
+
+        let task = Task { try await target.finalize(prefix: prefix, speakers: nil, progress: { _ in }) }
+        await stall.waitEntered()
+
+        // ここでprocessが落ちたとすると、終了処理は走らない。開始の前に数えてあるので、次の起動は諦める
+        XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 4)
+        let afterCrash = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(afterCrash.actions, [])
+        XCTAssertEqual(afterCrash.gaveUp, [prefix], "外したことを画面へ出すため、諦めた収録として返す")
+
+        task.cancel()
+        _ = await task.result
+    }
+
+    func testCancellationAndManualFailureGiveTheAttemptBackAndSuccessClearsIt() async throws {
+        let prefix = try await record()
+        let captureDirectory = captureRoot.appendingPathComponent(prefix)
+        try FinalizeAttempts.write(1, sessionDirectory: captureDirectory)
+
+        let stall = Stall()
+        let cancelled = finalizer(stallingEngines(stall))
+        let task = Task { try await cancelled.finalize(prefix: prefix, speakers: nil, progress: { _ in }) }
+        await stall.waitEntered()
+        XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 2)
+        task.cancel()
+        _ = await task.result
+        XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 1, "取り消しは失敗に数えない")
+
+        let failing = finalizer(fakeEngines(failTranscribe: URLError(.badServerResponse)))
+        do { try await failing.finalize(prefix: prefix, speakers: nil, manual: true, progress: noProgress) } catch {}
+        XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 1, "手動の失敗は数えない")
+        do { try await failing.finalize(prefix: prefix, speakers: nil, progress: noProgress) } catch {}
+        XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 2, "自動の失敗は数える")
+
+        try await finalizer(fakeEngines()).finalize(prefix: prefix, speakers: nil, progress: noProgress)
+        XCTAssertEqual(try FinalizeAttempts.read(sessionDirectory: captureDirectory), 0)
+    }
+
+    // MARK: - 確定し直しの途中で落ちた時
+
+    func testARefinalizeThatWasInterruptedResumesAndIsNotPrunedUntilItEnds() async throws {
+        let prefix = try await record()
+        let base = Date()
+        let first = finalizer(fakeEngines(), now: { base })
+        try await first.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+
+        try await first.requestRefinalize(prefix: prefix, speakers: 3)
+        // 依頼の後、確定し直しの途中で落ちた。確定済みなので、印が無ければ`.finalize`は出ない
+        let recovery = await first.recovery(recordingPrefix: nil)
+        XCTAssertFalse(recovery.actions.contains(.finalize(prefix: prefix)))
+        XCTAssertEqual(recovery.refinalizations, [.init(prefix: prefix, speakers: 3)])
+
+        let old = finalizer(fakeEngines(), now: { base.addingTimeInterval(30 * 86_400) })
+        let pruned = await old.pruneRawAudio()
+        XCTAssertEqual(pruned, [], "確定し直しの依頼が残る生音声は、7日を過ぎても消さない")
+        XCTAssertTrue(StandaloneFinalizer.hasRawAudio(prefix: prefix, captureRoot: captureRoot))
+
+        let spy = Spy()
+        let resumed = finalizer(fakeEngines(spy: spy))
+        try await resumed.finalize(prefix: prefix, speakers: 3, manual: true, progress: noProgress)
+        let arguments = await spy.speakerArguments
+        XCTAssertEqual(arguments, [3])
+        let after = await resumed.recovery(recordingPrefix: nil)
+        XCTAssertEqual(after.refinalizations, [], "成功したら印を消す")
+        let prunedAfter = await old.pruneRawAudio()
+        XCTAssertEqual(prunedAfter, [prefix], "印が消えれば、7日の削除に当たる")
+    }
+
+    func testTheRefinalizeRequestIsRemovedWhenTheUserCancelsOrAManualRunFailsButKeptWhenInterrupted() async throws {
+        let prefix = try await record()
+        let target = finalizer(fakeEngines())
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+
+        try await target.requestRefinalize(prefix: prefix, speakers: 2)
+        await target.cancelRefinalize(prefix: prefix)
+        var recovery = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(recovery.refinalizations, [], "利用者が取り消したら印を消す")
+
+        try await target.requestRefinalize(prefix: prefix, speakers: 2)
+        let stall = Stall()
+        let stalling = finalizer(stallingEngines(stall))
+        let task = Task { try await stalling.finalize(prefix: prefix, speakers: 2, manual: true, progress: { _ in }) }
+        await stall.waitEntered()
+        task.cancel()
+        _ = await task.result
+        recovery = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(recovery.refinalizations.map(\.prefix), [prefix], "打ち切りでは依頼を残して続きから行う")
+
+        let failing = finalizer(fakeEngines(failTranscribe: URLError(.badServerResponse)))
+        do { try await failing.finalize(prefix: prefix, speakers: 2, manual: true, progress: noProgress) } catch {}
+        recovery = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(recovery.refinalizations, [], "失敗は利用者に伝わるので、自動では繰り返さない")
+    }
+
+    func testARefinalizeThatKeepsCrashingIsGivenUpAndReported() async throws {
+        let prefix = try await record()
+        let target = finalizer(fakeEngines())
+        try await target.finalize(prefix: prefix, speakers: nil, progress: noProgress)
+        try await target.requestRefinalize(prefix: prefix, speakers: 2)
+        try FinalizeAttempts.write(4, sessionDirectory: captureRoot.appendingPathComponent(prefix))
+
+        let recovery = await target.recovery(recordingPrefix: nil)
+
+        XCTAssertEqual(recovery.refinalizations, [])
+        XCTAssertEqual(recovery.gaveUp, [prefix])
+        let again = await target.recovery(recordingPrefix: nil)
+        XCTAssertEqual(again.gaveUp, [], "依頼を外したので、次の回復では繰り返さない")
+    }
+
+    // MARK: - 整形とgate
+
+    #if canImport(FoundationModels)
+    private final class ChunkLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func add() { lock.withLock { count += 1 } }
+        var value: Int { lock.withLock { count } }
+    }
+
+    func testPolishingWaitsForLiveFusionThroughTheGateAndRunsWithoutOne() async throws {
+        let prefix = try await record()
+        let timedURL = documents.appendingPathComponent("\(prefix).timed.jsonl")
+        let outputURL = documents.appendingPathComponent("\(prefix).polished.md")
+        let chunks = ChunkLog()
+        let polishChunk: @Sendable (PolishChunk, Int) async -> [(speaker: String, text: String)]? = { chunk, _ in
+            chunks.add()
+            return chunk.body.map { (speaker: $0.speaker, text: $0.text) }
+        }
+
+        // gateを渡さなければ、待たずに終わる（Macの`notetaked polish`と同じ）
+        _ = try await Polisher.polishFile(
+            timedURL: timedURL, outputURL: outputURL, maxCharacters: 4_000, timeZone: .current, gate: nil,
+            polishChunk: polishChunk, progress: { _, _ in }, log: { _ in })
+        XCTAssertGreaterThan(chunks.value, 0)
+        let withoutGate = chunks.value
+
+        let gate = FusionGate()
+        await gate.liveDemandAdded()
+        let task = Task {
+            try await Polisher.polishFile(
+                timedURL: timedURL, outputURL: outputURL, maxCharacters: 4_000, timeZone: .current, gate: gate,
+                polishChunk: polishChunk, progress: { _, _ in }, log: { _ in })
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(chunks.value, withoutGate, "ライブの合成が待っている間は、整形のchunkを進めない")
+
+        await gate.liveDemandSettled()
+        _ = try await task.value
+        XCTAssertEqual(chunks.value, withoutGate * 2)
+    }
+    #endif
 
     // MARK: - 二段目
 

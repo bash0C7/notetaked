@@ -83,9 +83,16 @@ public actor StandaloneFinalizer {
         }
     }
 
+    public struct Refinalization: Sendable, Equatable {
+        public var prefix: String
+        public var speakers: Int?
+    }
+
     /// 起動時の回復の判断
     public struct Recovery: Sendable, Equatable {
         public var actions: [RecoveryAction]
+        /// 途中で落ちた手動の確定し直し（印が残っていて、生音声がある）。`actions`には出ない（確定済みのため）
+        public var refinalizations: [Refinalization]
         /// 自動の再試行を使い切って、確定していない収録
         public var gaveUp: [String]
         /// 生音声ディレクトリを読めなかった理由
@@ -104,23 +111,67 @@ public actor StandaloneFinalizer {
 
     /// 一段目の確定。2系統の一括認識と話者分離を行い、話者付きの`final.md`を書いて確定とする（合成はしない）。
     /// 生音声は消さない（消すのは`pruneRawAudio`）。候補は`<prefix>.candidates.jsonl`に残り、二段目が続ける。
-    /// 自動の再試行の失敗は`finalize-attempts`に数える。取り消しと手動（`manual`）の失敗は数えない
-    /// - Parameter importOnly: `finalize.json`が既にあり、認識を行わず取り込みだけ行う（回復の`importResult`）
+    /// 失敗の回数（`finalize-attempts`）は**認識の開始前に+1**する。認識の最中にprocessごと落ちる（jetsam）と
+    /// 例外を投げる機会が無いので、終わってからの加算では数えられず、同じ所で落ち続けるため。
+    /// 成功で消し、取り消し（継続の打ち切り）と手動（`manual`）の失敗では開始前の値へ戻す
+    /// - Parameter importOnly: `finalize.json`が既にあり、認識を行わず取り込みだけ行う（回復の`importResult`）。
+    ///   認識しないので開始前の加算はせず、失敗した時だけ数える
     public func finalize(
         prefix: String, speakers: Int?, manual: Bool = false, importOnly: Bool = false,
         progress: @escaping @Sendable (FinalizeUpdate) -> Void
     ) async throws {
         let captureDirectory = directory(prefix)
+        let before = (try? FinalizeAttempts.read(sessionDirectory: captureDirectory)) ?? 0
+        if !importOnly { try? FinalizeAttempts.write(before + 1, sessionDirectory: captureDirectory) }
         do {
             try await runFirstStage(
                 prefix: prefix, speakers: speakers, importOnly: importOnly, captureDirectory: captureDirectory,
                 progress: progress)
+            clearRefinalizeRequest(captureDirectory: captureDirectory)
         } catch is CancellationError {
+            // 打ち切りは失敗でなく、確定し直しの依頼も残す（次に続きから行う）
+            if !importOnly { try? FinalizeAttempts.write(before, sessionDirectory: captureDirectory) }
             throw CancellationError()
         } catch {
-            if !manual { noteFailure(captureDirectory: captureDirectory) }
+            if manual {
+                if !importOnly { try? FinalizeAttempts.write(before, sessionDirectory: captureDirectory) }
+                // 失敗は利用者に伝わる。自動では繰り返さず、利用者が改めて確定し直す
+                clearRefinalizeRequest(captureDirectory: captureDirectory)
+            } else if importOnly {
+                noteFailure(captureDirectory: captureDirectory)
+            }
             throw error
         }
+    }
+
+    // MARK: - 確定し直しの依頼
+
+    /// 手動の確定し直しの依頼の印。依頼を受けた時に置き、確定が成功するか、利用者が取り消すか、失敗が伝わるまで残す。
+    /// 確定し直しの最中は、前の回の`finalize.json`と確定済みの記録が残り「一段目が済んだ」と区別できないので、
+    /// 途中で落ちた時に回復が続きを行い、7日の生音声の削除が当たらないよう、この印で見分ける
+    public func requestRefinalize(prefix: String, speakers: Int?) throws {
+        try JSONFile.write(RefinalizeRequest(speakers: speakers), to: refinalizeRequestURL(directory(prefix)))
+    }
+
+    /// 利用者が確定し直しを取り消した。印を消す
+    public func cancelRefinalize(prefix: String) {
+        clearRefinalizeRequest(captureDirectory: directory(prefix))
+    }
+
+    private struct RefinalizeRequest: Codable { var speakers: Int? }
+
+    private func refinalizeRequestURL(_ captureDirectory: URL) -> URL {
+        captureDirectory.appendingPathComponent("refinalize-pending.json")
+    }
+
+    private func clearRefinalizeRequest(captureDirectory: URL) {
+        try? FileManager.default.removeItem(at: refinalizeRequestURL(captureDirectory))
+    }
+
+    private func refinalizeRequest(captureDirectory: URL) -> RefinalizeRequest? {
+        guard let data = try? Data(contentsOf: refinalizeRequestURL(captureDirectory)) else { return nil }
+        // 読めない印は「人数を指定しない確定し直し」として扱う（印があること自体が依頼）
+        return (try? JSONDecoder().decode(RefinalizeRequest.self, from: data)) ?? RefinalizeRequest(speakers: nil)
     }
 
     private func runFirstStage(
@@ -218,9 +269,29 @@ public actor StandaloneFinalizer {
         let scan = FinalizeRecovery.scan(captureRoot: configuration.captureRoot, outputDirectory: configuration.outputDirectory)
         let actions = FinalizeRecovery.actions(
             facts: scan.facts, recordingPrefix: recordingPrefix, modelAvailable: configuration.fusionModel() != nil)
-        return Recovery(
-            actions: actions, gaveUp: FinalizeRecovery.gaveUp(facts: scan.facts, recordingPrefix: recordingPrefix),
-            errors: scan.errors)
+        var gaveUp = FinalizeRecovery.gaveUp(facts: scan.facts, recordingPrefix: recordingPrefix)
+        var refinalizations: [Refinalization] = []
+        for fact in scan.facts.sorted(by: { $0.prefix < $1.prefix }) where fact.prefix != recordingPrefix {
+            let captureDirectory = directory(fact.prefix)
+            guard let request = refinalizeRequest(captureDirectory: captureDirectory) else { continue }
+            let covered = actions.contains {
+                switch $0 {
+                case .finalize(let prefix), .importResult(let prefix, _): return prefix == fact.prefix
+                case .render, .fuse: return false
+                }
+            }
+            if covered { continue }
+            if !Self.hasRawAudio(prefix: fact.prefix, captureRoot: configuration.captureRoot) {
+                clearRefinalizeRequest(captureDirectory: captureDirectory)
+            } else if FinalizeRetryPolicy.isGivenUp(failureCount: fact.failureCount) {
+                // 確定し直しの途中で落ち続けた。繰り返さないよう依頼を外し、外したことを伝える
+                clearRefinalizeRequest(captureDirectory: captureDirectory)
+                gaveUp.append(fact.prefix)
+            } else {
+                refinalizations.append(Refinalization(prefix: fact.prefix, speakers: request.speakers))
+            }
+        }
+        return Recovery(actions: actions, refinalizations: refinalizations, gaveUp: gaveUp, errors: scan.errors)
     }
 
     /// 取り込みの済んでいる収録の、`final.md`と`speakers.json`を`timed.jsonl`に合わせて書き直す（回復の`render`）
@@ -232,7 +303,8 @@ public actor StandaloneFinalizer {
     // MARK: - 生音声
 
     /// 一段目が済んで`RawAudioRetention.days`日を過ぎた生音声（`*.pcm`と`*.meta.jsonl`）を消す。消した収録のprefixを返す。
-    /// 一段目が済んでいない（確定していない・取り込みの済んでいない結果がある）収録と、収録中の収録は消さない。
+    /// 一段目が済んでいない（確定していない・取り込みの済んでいない結果がある）収録、確定し直しの依頼が残っている収録、
+    /// 収録中の収録は消さない。
     /// `session.json`は残す（二段目が端末とownerを辿るため）。消せなければlogへ出して残す
     @discardableResult
     public func pruneRawAudio(
@@ -244,6 +316,8 @@ public actor StandaloneFinalizer {
         for fact in scan.facts where fact.prefix != recordingPrefix {
             guard let finalized = fact.latestFinalizedRun, (fact.resultRun ?? 0) <= finalized else { continue }
             let captureDirectory = directory(fact.prefix)
+            // 確定し直しの依頼が残っている（途中で落ちた）収録は、これから使うので消さない
+            guard refinalizeRequest(captureDirectory: captureDirectory) == nil else { continue }
             let rawFiles = Self.rawAudioFiles(in: captureDirectory)
             guard !rawFiles.isEmpty else { continue }
             let finishedAt =

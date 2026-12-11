@@ -73,14 +73,29 @@ public enum Polisher {
 
     /// `<prefix>.timed.jsonl`を整形して`outputURL`（`<prefix>.polished.md`）へ原子的に書く。
     /// 発話が無ければ空のファイルを書く。chunkの整形に失敗した部分は原文のまま残る（`PolishChunker.merge`）
+    /// - Parameter gate: 渡すと、chunkごとの呼び出しを二段目の合成と同じ規則で`FusionGate`に通す（ライブの合成を優先し、
+    ///   modelを同時に呼ばない。iPhoneはライブと同じprocess・同じmodelのため）。nilなら（Macの`notetaked polish`）
+    ///   gateを通さず、従来と同じに動く
     /// - Parameter progress: 終えたchunk数と全chunk数
     @discardableResult
     public static func polishFile(
         timedURL: URL, outputURL: URL, maxCharacters: Int = PolishChunker.defaultMaxCharacters,
-        timeZone: TimeZone = .current, progress: @Sendable (Int, Int) -> Void = { _, _ in },
-        log: @Sendable (String) -> Void = Polisher.writeToStandardError
+        timeZone: TimeZone = .current, gate: FusionGate? = nil, progress: @Sendable (Int, Int) -> Void = { _, _ in },
+        log: @escaping @Sendable (String) -> Void = Polisher.writeToStandardError
     ) async throws -> URL {
         if let reason = availabilityError() { throw PolishError.unavailable(reason) }
+        return try await polishFile(
+            timedURL: timedURL, outputURL: outputURL, maxCharacters: maxCharacters, timeZone: timeZone, gate: gate,
+            polishChunk: { chunk, index in await polish(chunk: chunk, index: index, log: log) }, progress: progress,
+            log: log)
+    }
+
+    /// chunkの整形を差し替えられる版（modelを使えない環境のテスト用）
+    static func polishFile(
+        timedURL: URL, outputURL: URL, maxCharacters: Int, timeZone: TimeZone, gate: FusionGate?,
+        polishChunk: @escaping @Sendable (PolishChunk, Int) async -> [(speaker: String, text: String)]?,
+        progress: @Sendable (Int, Int) -> Void, log: @Sendable (String) -> Void
+    ) async throws -> URL {
         let text = try String(contentsOf: timedURL, encoding: .utf8)
         let records = NDJSON.decodeAll(text)
         guard
@@ -99,7 +114,12 @@ public enum Polisher {
         for (offset, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
             log("polish: chunk \(offset + 1)/\(chunks.count)")
-            outputs.append(await polish(chunk: chunk, index: offset + 1, log: log))
+            let index = offset + 1
+            if let gate {
+                outputs.append(try await gate.runStageTwo { await polishChunk(chunk, index) })
+            } else {
+                outputs.append(await polishChunk(chunk, index))
+            }
             progress(offset + 1, chunks.count)
         }
         let markdown = PolishRenderer.markdown(

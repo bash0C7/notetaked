@@ -40,7 +40,10 @@ final class MobileFinalizer {
     private(set) var revision = 0
 
     private let engine: StandaloneFinalizer
+    private let gate: FusionGate
     private let documents: URL
+    /// 確定し直しの依頼の印を書いている間（順番待ちへ入る前）の収録
+    private var requesting: Set<String> = []
     private var queue: [Job] = []
     private var running: Job?
     private var worker: Task<Void, Never>?
@@ -53,6 +56,7 @@ final class MobileFinalizer {
     init(gate: FusionGate) {
         let documents = MobileRecordingStore.documentsDirectory()
         self.documents = documents
+        self.gate = gate
         engine = StandaloneFinalizer(
             configuration: .init(
                 captureRoot: MobileRecordingStore.captureRoot(), outputDirectory: documents,
@@ -77,7 +81,12 @@ final class MobileFinalizer {
 
     /// 順番待ちか実行中。確定し直し・整形・名前付けを出さない判断に使う
     func isBusy(_ prefix: String) -> Bool {
-        running?.prefix == prefix || queue.contains { $0.prefix == prefix }
+        running?.prefix == prefix || queue.contains { $0.prefix == prefix } || requesting.contains(prefix)
+    }
+
+    /// 順番待ちにいて、まだ始まっていない手動の確定し直し（取り消せる）
+    func isQueuedRefinalize(_ prefix: String) -> Bool {
+        queue.contains { $0.prefix == prefix && $0.manual }
     }
 
     /// 一覧と詳細に出す、確定の状態の文
@@ -105,14 +114,37 @@ final class MobileFinalizer {
         add(Job(prefix: prefix, kind: .full))
     }
 
-    /// 人数を指定した（nilなら指定しない）確定し直し。生音声が残っている収録でだけ出す
+    /// 人数を指定した（nilなら指定しない）確定し直し。生音声が残っている収録でだけ行う。
+    /// 順番待ちへ入れる前に依頼の印を置く（途中で落ちても、次の起動が続きから行い、7日の削除に当たらないように）
     func refinalize(prefix: String, speakers: Int?) {
         guard StandaloneFinalizer.hasRawAudio(prefix: prefix, captureRoot: MobileRecordingStore.captureRoot()) else {
             messages[prefix] = "生音声が残っていないため、確定し直せません"
             revision += 1
             return
         }
-        add(Job(prefix: prefix, kind: .full, speakers: speakers, manual: true))
+        guard !isBusy(prefix) else { return }
+        requesting.insert(prefix)
+        Task { @MainActor [self] in
+            do {
+                try await engine.requestRefinalize(prefix: prefix, speakers: speakers)
+            } catch {
+                // 印が置けなくても確定し直しは行う（落ちた時に続きから行えないだけ）
+                Diag.log("finalize: \(prefix)の確定し直しの依頼を記録できません: \(error)")
+            }
+            requesting.remove(prefix)
+            add(Job(prefix: prefix, kind: .full, speakers: speakers, manual: true))
+        }
+    }
+
+    /// まだ始まっていない確定し直しを取り消す。依頼の印も消す
+    func cancelRefinalize(prefix: String) {
+        guard isQueuedRefinalize(prefix) else { return }
+        queue.removeAll { $0.prefix == prefix && $0.manual }
+        states[prefix] = nil
+        Task { @MainActor [self] in
+            await engine.cancelRefinalize(prefix: prefix)
+            revision += 1
+        }
     }
 
     /// 起動時の回復。7日を過ぎた生音声を消し、確定していない生音声（一段目）・取り込みの済んでいない結果・
@@ -124,7 +156,12 @@ final class MobileFinalizer {
             let recovery = await engine.recovery(recordingPrefix: recordingPrefix)
             for error in recovery.errors { Diag.log("finalize: 生音声を読めません: \(error)") }
             for prefix in recovery.gaveUp {
-                states[prefix] = FinalizeStateEvent(prefix: prefix, phase: .gaveUp, detail: "自動の再試行を使い切りました")
+                states[prefix] = FinalizeStateEvent(
+                    prefix: prefix, phase: .gaveUp, detail: "自動の再試行を使い切りました（確定中にアプリが落ち続けたため、自動では続けません）")
+            }
+            // 確定し直しの途中で落ちた収録は、依頼の人数のまま続きから行う
+            for request in recovery.refinalizations {
+                add(Job(prefix: request.prefix, kind: .full, speakers: request.speakers, manual: true))
             }
             for action in recovery.actions {
                 switch action {
@@ -144,17 +181,22 @@ final class MobileFinalizer {
         }
     }
 
-    /// 前面に戻った時。継続が打ち切られて止まっていた仕事を続きから再開する
+    /// 前面に戻った時。継続が打ち切られて止まっていた仕事を続きから再開する。
+    /// 動いている仕事に継続の要求がまだ無ければ付ける（停止直後や起動時の回復は、前面になる前に始まりうるため）
     func didBecomeActive() {
-        guard suspended else { return }
-        suspended = false
-        startWorkerIfNeeded()
+        if suspended {
+            suspended = false
+            startWorkerIfNeeded()
+        } else if worker != nil {
+            continued.begin(summary: "文字起こしの確定")
+        }
     }
 
     private func add(_ job: Job) {
         guard running?.prefix != job.prefix, !queue.contains(where: { $0.prefix == job.prefix }) else { return }
         queue.append(job)
         messages[job.prefix] = nil
+        if worker != nil { continued.begin(summary: "文字起こしの確定") }
         states[job.prefix] = FinalizeStateEvent(prefix: job.prefix, phase: .waiting)
         startWorkerIfNeeded()
     }
@@ -254,8 +296,8 @@ final class MobileFinalizer {
 
     // MARK: - 話者
 
-    func speakers(prefix: String) async -> [SpeakersFile.Speaker] {
-        (try? await engine.speakers(prefix: prefix))?.speakers ?? []
+    func speakersFile(prefix: String) async -> SpeakersFile? {
+        try? await engine.speakers(prefix: prefix)
     }
 
     func rename(prefix: String, id: String, name: String) async throws {
@@ -278,11 +320,14 @@ final class MobileFinalizer {
         polishing[prefix] = "準備中"
         polishErrors[prefix] = nil
         let documents = documents
+        let gate = gate
         Task { @MainActor [self] in
             do {
                 try await Polisher.polishFile(
                     timedURL: SessionFiles.timedURL(prefix: prefix, directory: documents),
                     outputURL: Polisher.polishedURL(prefix: prefix, directory: documents),
+                    // 二段目と同じ規則でライブの合成を優先し、modelを同時に呼ばない
+                    gate: gate,
                     progress: { done, total in
                         Task { @MainActor in
                             if self.polishing[prefix] != nil { self.polishing[prefix] = "\(done)/\(total)" }

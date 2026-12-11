@@ -59,7 +59,7 @@ public struct FinalizeEngines: Sendable {
         log: @escaping @Sendable (String) -> Void = { _ in }, notice: @escaping @Sendable (String) -> Void
     ) async throws -> FinalizeEngines {
         let engines = try await system(locale: locale, glossary: glossary, mode: mode, computeUnits: computeUnits, log: log)
-        return await engines.withoutDiarizerFallback(
+        return try await engines.withoutDiarizerFallback(
             owner: owner, prepare: prepareDiarizer ?? { try await OfflineSpeakerDiarization.ensureModels(computeUnits: computeUnits) },
             log: log, notice: notice)
     }
@@ -70,11 +70,13 @@ public struct FinalizeEngines: Sendable {
     public func withoutDiarizerFallback(
         owner: String, prepare: @Sendable () async throws -> Void,
         log: @escaping @Sendable (String) -> Void = { _ in }, notice: @escaping @Sendable (String) -> Void
-    ) async -> FinalizeEngines {
+    ) async throws -> FinalizeEngines {
         let reason = "話者分離を行えないため、全ての発話を「\(owner)」として確定しました。通信できる時に「確定し直す」と話者を分けられます"
         do {
             try await prepare()
         } catch {
+            // 継続の打ち切りで取得が中断された時に、縮退の通知を書かない
+            if error is CancellationError { throw error }
             log("話者分離のmodelを用意できません: \(error)")
             notice(reason)
             var degraded = self
